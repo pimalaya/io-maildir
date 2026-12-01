@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `MaildirClient::copy` and `r#move` landing an entry without its keywords when the source's `dovecot-keywords` file cannot be read.
+
+  With `dovecot_keywords` set, the file was read as empty, so no letter of the entry named a keyword and all were dropped, the transfer succeeding. It is now refused before the entry is touched. An entry carrying no keyword letter is transferred as before, and reading a mailbox still degrades to unresolved keywords.
+
 ## [0.5.0] - 2026-11-15
 
 ### Changed

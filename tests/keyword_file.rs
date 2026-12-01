@@ -110,6 +110,43 @@ fn a_copy_into_a_file_that_does_not_parse_delivers_nothing() {
     assert!(names(&dir.path().join("B"), "tmp").is_empty());
 }
 
+/// The source's file names the keywords a transfer carries: one that
+/// cannot be read refuses the transfer, where reading it as empty
+/// landed the entry stripped of its keywords.
+#[test]
+#[cfg(unix)]
+fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("A");
+    let (client, source) = store_with(&root, b"0 $Important\n");
+    let (_, target) = store_with(&dir.path().join("B"), b"0 $Junk\n");
+    fs::write(root.join("cur/1.host:2,Sa"), b"\r\n").unwrap();
+    fs::write(root.join("cur/2.host:2,S"), b"\r\n").unwrap();
+
+    let sidecar = root.join("dovecot-keywords");
+    fs::set_permissions(&sidecar, Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&sidecar).is_ok() {
+        return;
+    }
+
+    let copied = client.copy("1.host", source.clone(), target.clone(), None);
+    assert!(copied.is_err());
+    let moved = client.r#move("1.host", source.clone(), target.clone(), None);
+    assert!(moved.is_err());
+
+    assert!(names(&root, "cur").contains(&String::from("1.host:2,Sa")));
+    assert!(names(&dir.path().join("B"), "cur").is_empty());
+    assert!(names(&dir.path().join("B"), "tmp").is_empty());
+    let table = fs::read(dir.path().join("B/dovecot-keywords")).unwrap();
+    assert_eq!(table, b"0 $Junk\n");
+
+    client.r#move("2.host", source, target, None).unwrap();
+    assert_eq!(names(&root, "cur"), ["1.host:2,Sa"]);
+    assert_eq!(names(&dir.path().join("B"), "cur").len(), 1);
+}
+
 #[test]
 fn a_keyword_differing_by_case_takes_the_slot_the_file_names() {
     let dir = tempdir().unwrap();

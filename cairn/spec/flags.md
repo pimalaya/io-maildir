@@ -106,6 +106,16 @@ With `dovecot_keywords` set, a copy or a move across Maildirs SHALL rename the k
 - WHEN it is copied to the target
 - THEN the copy reads `\Flagged \Seen $Important Project X` and the target file still names `a` `$Junk`
 
+### Requirement: A transfer needs the source's keyword file
+
+With `dovecot_keywords` set, a copy or a move of an entry carrying keyword letters SHALL fail, the entry untouched and nothing delivered, when the source's `dovecot-keywords` file cannot be read. An entry carrying no keyword letter SHALL be transferred without reading it, and a source holding no such file names no letter.
+
+#### Scenario: A source file that cannot be read
+
+- GIVEN a source whose `dovecot-keywords` file cannot be read and an entry `:2,Sa` in it
+- WHEN it is copied or moved to another Maildir
+- THEN the transfer fails, the entry keeps its name and the target holds nothing new
+
 ### Requirement: A keyword that would not read back is not written
 
 A keyword SHALL reach the `dovecot-keywords` file or the keyword header only when it reads back as written: not empty, not padded with whitespace, holding no control character and, for the header, not holding the header's separator. Any other keyword SHALL be dropped with a warning and the write SHALL go on without it: it gets no slot and no letter, and the header does not name it. A name the `dovecot-keywords` file already holds SHALL keep its slot whatever it holds, so a file another tool wrote is never renumbered. The serialiser SHALL skip a name holding a line feed.

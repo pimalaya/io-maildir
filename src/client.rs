@@ -815,6 +815,9 @@ impl MaildirClient {
     ///
     /// Their slots are allocated in `target` on the way, so a keyword
     /// file that cannot be rewritten fails the delivery before it lands.
+    /// The source's file failing to load fails it too: read as empty, it
+    /// would name none of the letters and the entry would land without
+    /// its keywords.
     fn entry_keywords(
         &self,
         source: &Maildir,
@@ -833,7 +836,7 @@ impl MaildirClient {
             return Ok(None);
         }
 
-        let table = self.keyword_table(source);
+        let table = self.load_dovecot_keywords(source)?;
         let mut flags = MaildirFlags::with_dovecot(&entry, &table);
         let keywords = flags.drain_keywords();
 

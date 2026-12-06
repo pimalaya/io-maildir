@@ -9,11 +9,12 @@
 //! client.maildir_rename("inbox", "archive").unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{collections::BTreeSet, format, vec::Vec};
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, dir_entries, rename},
@@ -22,18 +23,43 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_rename`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirRenameError {
     /// A name resolves to the store root, outside it or onto a
     /// subdirectory.
-    #[error("Maildir rename failed: `{0}` names no folder below the store root")]
     NotAFolder(MaildirPath),
     /// A Maildir++ folder the rename would land on already exists.
-    #[error("Maildir rename failed: {0} already exists")]
     TargetExists(MaildirFsPath),
     /// The store root could not be read, or a folder renamed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirRenameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAFolder(name) => write!(
+                f,
+                "Maildir rename failed: `{name}` names no folder below the store root"
+            ),
+            Self::TargetExists(path) => write!(f, "Maildir rename failed: {path} already exists"),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirRenameError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirRenameError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Renames the Maildir `from` to `to`, both logical mailbox paths

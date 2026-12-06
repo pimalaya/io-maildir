@@ -27,11 +27,12 @@
 //! println!("moved as {id}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{collections::BTreeSet, string::String};
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, dir_sync, path_free, rename},
@@ -48,20 +49,62 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_move`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryMoveError {
     /// The source entry could not be located.
-    #[error(transparent)]
-    Locate(#[from] MaildirEntryLocateError),
+    Locate(MaildirEntryLocateError),
     /// The keyword file of the source could not be read.
-    #[error(transparent)]
-    DovecotLoad(#[from] MaildirDovecotLoadError),
+    DovecotLoad(MaildirDovecotLoadError),
     /// The slots of the keywords could not be allocated in the target.
-    #[error(transparent)]
-    DovecotStore(#[from] MaildirDovecotStoreError),
+    DovecotStore(MaildirDovecotStoreError),
     /// The rename or a flush failed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryMoveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Locate(err) => fmt::Display::fmt(err, f),
+            Self::DovecotLoad(err) => fmt::Display::fmt(err, f),
+            Self::DovecotStore(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryMoveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Locate(err) => err.source(),
+            Self::DovecotLoad(err) => err.source(),
+            Self::DovecotStore(err) => err.source(),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirEntryLocateError> for MaildirEntryMoveError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::Locate(err)
+    }
+}
+
+impl From<MaildirDovecotLoadError> for MaildirEntryMoveError {
+    fn from(err: MaildirDovecotLoadError) -> Self {
+        Self::DovecotLoad(err)
+    }
+}
+
+impl From<MaildirDovecotStoreError> for MaildirEntryMoveError {
+    fn from(err: MaildirDovecotStoreError) -> Self {
+        Self::DovecotStore(err)
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryMoveError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Moves the entry `id` of `source` into `target` under a name minted

@@ -18,13 +18,12 @@
 //! client.dovecot_store(&maildir, &table).unwrap();
 //! ```
 
-use core::str;
+use core::{error::Error, fmt, str};
 
 use alloc::{collections::BTreeMap, string::String};
 
 use io_free::{fs::FsKind, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{
@@ -38,14 +37,39 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_dovecot_store`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirDovecotStoreError {
     /// The file holds a line that is no keyword slot, or is not UTF-8.
-    #[error("Maildir dovecot store failed: {0} does not parse and is left as it is")]
     Malformed(MaildirFsPath),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirDovecotStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(path) => write!(
+                f,
+                "Maildir dovecot store failed: {path} does not parse and is left as it is"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirDovecotStoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirDovecotStoreError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 impl From<MaildirDovecotLoadError> for MaildirDovecotStoreError {

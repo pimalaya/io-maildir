@@ -18,6 +18,8 @@
 //! println!("found {path} in /{subdir} with flags `{flags}`");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
@@ -29,7 +31,6 @@ use io_free::{
     io::Io,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, dir_entries, is_kind},
@@ -40,14 +41,38 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_locate`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryLocateError {
     /// No entry with the given ID exists in the Maildir.
-    #[error("Maildir message locate failed: message {0} not found")]
     NotFound(String),
     /// A subdirectory could not be read.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryLocateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => {
+                write!(f, "Maildir message locate failed: message {id} not found")
+            }
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryLocateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryLocateError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Successful output of [`maildir_entry_locate`].

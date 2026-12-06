@@ -14,13 +14,12 @@
 //! }
 //! ```
 
-use core::str;
+use core::{error::Error, fmt, str};
 
 use alloc::{collections::BTreeMap, string::String};
 
 use io_free::{fs::FsKind, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at, is_kind},
@@ -29,11 +28,32 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_dovecot_load`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirDovecotLoadError {
     /// The file could not be read.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirDovecotLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirDovecotLoadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirDovecotLoadError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Loads the `dovecot-keywords` slot table of `maildir`.

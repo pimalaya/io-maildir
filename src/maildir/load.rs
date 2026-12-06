@@ -11,11 +11,12 @@
 //! println!("{}", maildir.path());
 //! ```
 
+use core::{error::Error, fmt};
+
 use io_free::{
     fs::{FsError, FsKind},
     io::Io,
 };
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at, is_kind},
@@ -25,21 +26,48 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_load`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirLoadError {
     /// The name resolves outside the store or onto a subdirectory.
-    #[error("Maildir load failed: `{0}` names neither the store root nor a folder below it")]
     NotAFolder(MaildirPath),
     /// The resolved path is no directory.
-    #[error("path {0} is not a directory")]
     NotDir(MaildirFsPath),
     /// One of the cur/new/tmp subdirectories is missing.
-    #[error("missing {0}/ subdirectory at Maildir {1}")]
     MissingSubdir(&'static str, MaildirFsPath),
     /// A subdirectory could not be read for another reason than its
     /// absence, such as a folder that cannot be searched.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAFolder(name) => write!(
+                f,
+                "Maildir load failed: `{name}` names neither the store root nor a folder below it"
+            ),
+            Self::NotDir(path) => write!(f, "path {path} is not a directory"),
+            Self::MissingSubdir(subdir, path) => {
+                write!(f, "missing {subdir}/ subdirectory at Maildir {path}")
+            }
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirLoadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirLoadError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Opens the existing Maildir `name` resolves to under `store`, checking

@@ -27,3 +27,13 @@ Every Maildir operation SHALL be an `async fn` over io-free, bounded by `Maildir
 - GIVEN a client implementing `run`, `store` and `unique` over a host of its own
 - WHEN it creates a Maildir, then stores an entry
 - THEN the creation draws no unique name and the store draws one, naming the entry after it
+
+### Requirement: An error says its own level
+
+Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A message SHALL describe its own level only, the error it wraps returned by `source()` and printed nowhere else: `MaildirFsError` SHALL read `Maildir filesystem request on <path> failed`, its `FsError` as source, whose own source is the host's error when it gave one. An error wrapping another one whole SHALL forward that error's message and source. The variants of `MaildirClientError` SHALL be named after the coroutine error they hold, Target_Verb without the crate prefix (`DovecotLoad`, `EntryGet`, `MaildirLoad`).
+
+#### Scenario: A folder that cannot be searched
+
+- GIVEN a folder `Locked` whose mode forbids searching it
+- WHEN it is loaded
+- THEN the error reads `Maildir filesystem request on <root>/Locked/cur failed`, its source the permission error, and no message of the chain repeats another

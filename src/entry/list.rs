@@ -13,11 +13,12 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::collections::BTreeSet;
 
 use io_free::{fs::FsKind, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo},
@@ -30,14 +31,39 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_list`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryListError {
     /// Every read listed a name that was gone when its kind was read.
-    #[error("Maildir messages list failed: {0} kept changing while it was read")]
     Unstable(MaildirFsPath),
     /// A subdirectory could not be read.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unstable(path) => write!(
+                f,
+                "Maildir messages list failed: {path} kept changing while it was read"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryListError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryListError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Lists every entry of `maildir` from one read of `new/` and one of

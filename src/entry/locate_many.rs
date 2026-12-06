@@ -18,6 +18,8 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
@@ -25,7 +27,6 @@ use alloc::{
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo},
@@ -37,11 +38,32 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_locate_many`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryLocateManyError {
     /// A subdirectory could not be read.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryLocateManyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryLocateManyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryLocateManyError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Locates the entries of `maildir` named by `ids`, exact logical IDs or

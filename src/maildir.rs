@@ -13,6 +13,7 @@ pub mod load;
 pub mod rename;
 
 use core::{
+    error::Error,
     fmt,
     hash::{Hash, Hasher},
     str::FromStr,
@@ -20,23 +21,35 @@ use core::{
 
 use alloc::string::String;
 
-use thiserror::Error;
-
 use crate::{entry::MaildirEntry, path::MaildirFsPath};
 
 /// Failure causes when validating a Maildir on disk.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirError {
     /// The resolved path exists but is not a directory.
-    #[error("path {0} is not a directory")]
     NotDir(MaildirFsPath),
     /// One of the cur/new/tmp subdirectories is missing.
-    #[error("missing {0}/ subdirectory at Maildir {1}")]
     MissingSubdir(&'static str, MaildirFsPath),
     /// A subdirectory name is none of cur, new or tmp.
-    #[error("invalid Maildir subdir {0:?}: expected cur, new or tmp")]
     InvalidSubdir(String),
 }
+
+impl fmt::Display for MaildirError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDir(path) => write!(f, "path {path} is not a directory"),
+            Self::MissingSubdir(subdir, path) => {
+                write!(f, "missing {subdir}/ subdirectory at Maildir {path}")
+            }
+            Self::InvalidSubdir(name) => write!(
+                f,
+                "invalid Maildir subdir {name:?}: expected cur, new or tmp"
+            ),
+        }
+    }
+}
+
+impl Error for MaildirError {}
 
 /// Name of the `cur` subdirectory, holding entries already seen by a
 /// client.

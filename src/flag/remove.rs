@@ -15,9 +15,10 @@
 //! client.flags_remove(&maildir, "1700000000.1.M0P1.host", &flags).unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo},
@@ -30,21 +31,60 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_flags_remove`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirFlagsRemoveError {
     /// The keyword file could not be read.
-    #[error(transparent)]
-    Dovecot(#[from] MaildirDovecotLoadError),
+    Dovecot(MaildirDovecotLoadError),
     /// The entry could not be located.
-    #[error(transparent)]
-    Locate(#[from] MaildirEntryLocateError),
+    Locate(MaildirEntryLocateError),
     /// The entry carries an info section other than `2,<flags>`, such
     /// as an experimental `:1,` one, which a flag write would lose.
-    #[error("Maildir flags remove failed: entry {0} carries a non-flag info section")]
     ForeignInfo(MaildirFsPath),
     /// The rename failed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirFlagsRemoveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dovecot(err) => fmt::Display::fmt(err, f),
+            Self::Locate(err) => fmt::Display::fmt(err, f),
+            Self::ForeignInfo(path) => write!(
+                f,
+                "Maildir flags remove failed: entry {path} carries a non-flag info section"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirFlagsRemoveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Dovecot(err) => err.source(),
+            Self::Locate(err) => err.source(),
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirDovecotLoadError> for MaildirFlagsRemoveError {
+    fn from(err: MaildirDovecotLoadError) -> Self {
+        Self::Dovecot(err)
+    }
+}
+
+impl From<MaildirEntryLocateError> for MaildirFlagsRemoveError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::Locate(err)
+    }
+}
+
+impl From<MaildirFsError> for MaildirFlagsRemoveError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Removes `flags` from the entry `id` of `maildir`.
@@ -58,7 +98,8 @@ pub enum MaildirFlagsRemoveError {
 /// Entries in `/cur` are renamed with the remaining flags. A `/new`
 /// entry moves to `/cur` when its flags change to a nonempty set, and
 /// stays in `/new` with its plain logical ID when its flags are cleared.
-/// An unchanged entry and an entry in `/tmp` are left untouched.
+/// An unchanged entry and an entry in `/tmp` are left untouched, and a
+/// rename onto a name another entry holds fails rather than replace it.
 pub async fn maildir_flags_remove<V: MaildirIo>(
     io: Io<V>,
     maildir: &Maildir,

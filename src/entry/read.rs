@@ -17,6 +17,8 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
@@ -25,7 +27,6 @@ use alloc::{
 
 use io_free::io::Io;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at},
@@ -37,11 +38,32 @@ use crate::{
 };
 
 /// Failure causes of the entry reads.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryReadError {
     /// An entry could not be read, or the host interrupted a read.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryReadError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// The entries [`maildir_entry_read_readable`] read, and the ones it

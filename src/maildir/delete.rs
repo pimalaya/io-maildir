@@ -9,11 +9,12 @@
 //! client.maildir_delete("inbox").unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{collections::BTreeSet, format};
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at, dir_entries},
@@ -22,15 +23,40 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_delete`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirDeleteError {
     /// The name resolves to the store root, outside it or onto a
     /// subdirectory.
-    #[error("Maildir delete failed: `{0}` names no folder below the store root")]
     NotAFolder(MaildirPath),
     /// The store root could not be read, or a directory removed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirDeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAFolder(name) => write!(
+                f,
+                "Maildir delete failed: `{name}` names no folder below the store root"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirDeleteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirDeleteError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Recursively removes the Maildir `name` resolves to under `store`. On

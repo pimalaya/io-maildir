@@ -11,7 +11,7 @@
 //! its own way (an Android storage bridge, an in-memory test double)
 //! builds them with the `client` feature alone.
 
-use core::{error::Error, future::Future};
+use core::{error::Error, fmt, future::Future};
 
 use alloc::{
     boxed::Box,
@@ -21,7 +21,6 @@ use alloc::{
 };
 
 use io_free::{fs::Fs, io::Io};
-use thiserror::Error;
 
 use crate::{
     coroutine::MaildirFsError,
@@ -39,71 +38,226 @@ use crate::{
 
 /// Errors returned by the [`MaildirClient`] and [`MaildirClientAsync`]
 /// operations.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum MaildirClientError {
     /// The dovecot-keywords load coroutine failed.
-    #[error(transparent)]
-    MaildirDovecotLoad(#[from] MaildirDovecotLoadError),
+    DovecotLoad(MaildirDovecotLoadError),
     /// The dovecot-keywords store coroutine failed.
-    #[error(transparent)]
-    MaildirDovecotStore(#[from] MaildirDovecotStoreError),
+    DovecotStore(MaildirDovecotStoreError),
     /// The flags-add coroutine failed.
-    #[error(transparent)]
-    FlagsAdd(#[from] MaildirFlagsAddError),
+    FlagsAdd(MaildirFlagsAddError),
     /// The flags-remove coroutine failed.
-    #[error(transparent)]
-    FlagsRemove(#[from] MaildirFlagsRemoveError),
+    FlagsRemove(MaildirFlagsRemoveError),
     /// The flags-set coroutine failed.
-    #[error(transparent)]
-    FlagsSet(#[from] MaildirFlagsSetError),
+    FlagsSet(MaildirFlagsSetError),
     /// The Maildir-create coroutine failed.
-    #[error(transparent)]
-    MaildirCreate(#[from] MaildirCreateError),
+    MaildirCreate(MaildirCreateError),
     /// The Maildir-delete coroutine failed.
-    #[error(transparent)]
-    MaildirDelete(#[from] MaildirDeleteError),
+    MaildirDelete(MaildirDeleteError),
     /// The Maildir-list coroutine failed.
-    #[error(transparent)]
-    MaildirList(#[from] MaildirListError),
+    MaildirList(MaildirListError),
     /// The Maildir-load coroutine failed.
-    #[error(transparent)]
-    MaildirLoad(#[from] MaildirLoadError),
+    MaildirLoad(MaildirLoadError),
     /// The Maildir-rename coroutine failed.
-    #[error(transparent)]
-    MaildirRename(#[from] MaildirRenameError),
+    MaildirRename(MaildirRenameError),
     /// The entry-copy coroutine failed.
-    #[error(transparent)]
-    EntryCopy(#[from] MaildirEntryCopyError),
+    EntryCopy(MaildirEntryCopyError),
     /// The entry-delete coroutine failed.
-    #[error(transparent)]
-    EntryDelete(#[from] MaildirEntryDeleteError),
+    EntryDelete(MaildirEntryDeleteError),
     /// The entry-get coroutine failed.
-    #[error(transparent)]
-    EntryGet(#[from] MaildirEntryGetError),
+    EntryGet(MaildirEntryGetError),
     /// The entry-list coroutine failed.
-    #[error(transparent)]
-    EntryList(#[from] MaildirEntryListError),
+    EntryList(MaildirEntryListError),
     /// The entry-locate coroutine failed.
-    #[error(transparent)]
-    EntryLocate(#[from] MaildirEntryLocateError),
+    EntryLocate(MaildirEntryLocateError),
     /// The entry-locate-many coroutine failed.
-    #[error(transparent)]
-    EntryLocateMany(#[from] MaildirEntryLocateManyError),
+    EntryLocateMany(MaildirEntryLocateManyError),
     /// The entry-move coroutine failed.
-    #[error(transparent)]
-    EntryMove(#[from] MaildirEntryMoveError),
+    EntryMove(MaildirEntryMoveError),
     /// An entry-read coroutine failed.
-    #[error(transparent)]
-    EntryRead(#[from] MaildirEntryReadError),
+    EntryRead(MaildirEntryReadError),
     /// The entry-store coroutine failed.
-    #[error(transparent)]
-    EntryStore(#[from] MaildirEntryStoreError),
+    EntryStore(MaildirEntryStoreError),
     /// A coroutine of the caller's own failed on a filesystem request.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
     /// The implementation's own means of answering requests failed.
-    #[error(transparent)]
     Transport(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for MaildirClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DovecotLoad(err) => fmt::Display::fmt(err, f),
+            Self::DovecotStore(err) => fmt::Display::fmt(err, f),
+            Self::FlagsAdd(err) => fmt::Display::fmt(err, f),
+            Self::FlagsRemove(err) => fmt::Display::fmt(err, f),
+            Self::FlagsSet(err) => fmt::Display::fmt(err, f),
+            Self::MaildirCreate(err) => fmt::Display::fmt(err, f),
+            Self::MaildirDelete(err) => fmt::Display::fmt(err, f),
+            Self::MaildirList(err) => fmt::Display::fmt(err, f),
+            Self::MaildirLoad(err) => fmt::Display::fmt(err, f),
+            Self::MaildirRename(err) => fmt::Display::fmt(err, f),
+            Self::EntryCopy(err) => fmt::Display::fmt(err, f),
+            Self::EntryDelete(err) => fmt::Display::fmt(err, f),
+            Self::EntryGet(err) => fmt::Display::fmt(err, f),
+            Self::EntryList(err) => fmt::Display::fmt(err, f),
+            Self::EntryLocate(err) => fmt::Display::fmt(err, f),
+            Self::EntryLocateMany(err) => fmt::Display::fmt(err, f),
+            Self::EntryMove(err) => fmt::Display::fmt(err, f),
+            Self::EntryRead(err) => fmt::Display::fmt(err, f),
+            Self::EntryStore(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::DovecotLoad(err) => err.source(),
+            Self::DovecotStore(err) => err.source(),
+            Self::FlagsAdd(err) => err.source(),
+            Self::FlagsRemove(err) => err.source(),
+            Self::FlagsSet(err) => err.source(),
+            Self::MaildirCreate(err) => err.source(),
+            Self::MaildirDelete(err) => err.source(),
+            Self::MaildirList(err) => err.source(),
+            Self::MaildirLoad(err) => err.source(),
+            Self::MaildirRename(err) => err.source(),
+            Self::EntryCopy(err) => err.source(),
+            Self::EntryDelete(err) => err.source(),
+            Self::EntryGet(err) => err.source(),
+            Self::EntryList(err) => err.source(),
+            Self::EntryLocate(err) => err.source(),
+            Self::EntryLocateMany(err) => err.source(),
+            Self::EntryMove(err) => err.source(),
+            Self::EntryRead(err) => err.source(),
+            Self::EntryStore(err) => err.source(),
+            Self::Fs(err) => err.source(),
+            Self::Transport(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirDovecotLoadError> for MaildirClientError {
+    fn from(err: MaildirDovecotLoadError) -> Self {
+        Self::DovecotLoad(err)
+    }
+}
+
+impl From<MaildirDovecotStoreError> for MaildirClientError {
+    fn from(err: MaildirDovecotStoreError) -> Self {
+        Self::DovecotStore(err)
+    }
+}
+
+impl From<MaildirFlagsAddError> for MaildirClientError {
+    fn from(err: MaildirFlagsAddError) -> Self {
+        Self::FlagsAdd(err)
+    }
+}
+
+impl From<MaildirFlagsRemoveError> for MaildirClientError {
+    fn from(err: MaildirFlagsRemoveError) -> Self {
+        Self::FlagsRemove(err)
+    }
+}
+
+impl From<MaildirFlagsSetError> for MaildirClientError {
+    fn from(err: MaildirFlagsSetError) -> Self {
+        Self::FlagsSet(err)
+    }
+}
+
+impl From<MaildirCreateError> for MaildirClientError {
+    fn from(err: MaildirCreateError) -> Self {
+        Self::MaildirCreate(err)
+    }
+}
+
+impl From<MaildirDeleteError> for MaildirClientError {
+    fn from(err: MaildirDeleteError) -> Self {
+        Self::MaildirDelete(err)
+    }
+}
+
+impl From<MaildirListError> for MaildirClientError {
+    fn from(err: MaildirListError) -> Self {
+        Self::MaildirList(err)
+    }
+}
+
+impl From<MaildirLoadError> for MaildirClientError {
+    fn from(err: MaildirLoadError) -> Self {
+        Self::MaildirLoad(err)
+    }
+}
+
+impl From<MaildirRenameError> for MaildirClientError {
+    fn from(err: MaildirRenameError) -> Self {
+        Self::MaildirRename(err)
+    }
+}
+
+impl From<MaildirEntryCopyError> for MaildirClientError {
+    fn from(err: MaildirEntryCopyError) -> Self {
+        Self::EntryCopy(err)
+    }
+}
+
+impl From<MaildirEntryDeleteError> for MaildirClientError {
+    fn from(err: MaildirEntryDeleteError) -> Self {
+        Self::EntryDelete(err)
+    }
+}
+
+impl From<MaildirEntryGetError> for MaildirClientError {
+    fn from(err: MaildirEntryGetError) -> Self {
+        Self::EntryGet(err)
+    }
+}
+
+impl From<MaildirEntryListError> for MaildirClientError {
+    fn from(err: MaildirEntryListError) -> Self {
+        Self::EntryList(err)
+    }
+}
+
+impl From<MaildirEntryLocateError> for MaildirClientError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::EntryLocate(err)
+    }
+}
+
+impl From<MaildirEntryLocateManyError> for MaildirClientError {
+    fn from(err: MaildirEntryLocateManyError) -> Self {
+        Self::EntryLocateMany(err)
+    }
+}
+
+impl From<MaildirEntryMoveError> for MaildirClientError {
+    fn from(err: MaildirEntryMoveError) -> Self {
+        Self::EntryMove(err)
+    }
+}
+
+impl From<MaildirEntryReadError> for MaildirClientError {
+    fn from(err: MaildirEntryReadError) -> Self {
+        Self::EntryRead(err)
+    }
+}
+
+impl From<MaildirEntryStoreError> for MaildirClientError {
+    fn from(err: MaildirEntryStoreError) -> Self {
+        Self::EntryStore(err)
+    }
+}
+
+impl From<MaildirFsError> for MaildirClientError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// The options of a client keeping none: no keyword, no header

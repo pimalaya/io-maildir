@@ -33,11 +33,12 @@
 //! println!("copied as {id}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use io_free::{fs::FsError, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{
@@ -60,20 +61,62 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_copy`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryCopyError {
     /// The source entry could not be located.
-    #[error(transparent)]
-    Locate(#[from] MaildirEntryLocateError),
+    Locate(MaildirEntryLocateError),
     /// The keyword file of the source could not be read.
-    #[error(transparent)]
-    DovecotLoad(#[from] MaildirDovecotLoadError),
+    DovecotLoad(MaildirDovecotLoadError),
     /// The slots of the keywords could not be allocated in the target.
-    #[error(transparent)]
-    DovecotStore(#[from] MaildirDovecotStoreError),
+    DovecotStore(MaildirDovecotStoreError),
     /// A filesystem request of the delivery failed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Locate(err) => fmt::Display::fmt(err, f),
+            Self::DovecotLoad(err) => fmt::Display::fmt(err, f),
+            Self::DovecotStore(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryCopyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Locate(err) => err.source(),
+            Self::DovecotLoad(err) => err.source(),
+            Self::DovecotStore(err) => err.source(),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirEntryLocateError> for MaildirEntryCopyError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::Locate(err)
+    }
+}
+
+impl From<MaildirDovecotLoadError> for MaildirEntryCopyError {
+    fn from(err: MaildirDovecotLoadError) -> Self {
+        Self::DovecotLoad(err)
+    }
+}
+
+impl From<MaildirDovecotStoreError> for MaildirEntryCopyError {
+    fn from(err: MaildirDovecotStoreError) -> Self {
+        Self::DovecotStore(err)
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryCopyError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Copies the entry `id` of `source` into `target` under a name minted

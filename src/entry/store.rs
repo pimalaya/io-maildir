@@ -23,6 +23,8 @@
 //! println!("stored {id} at {path}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -30,7 +32,6 @@ use alloc::{
 
 use io_free::io::Io;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{
@@ -45,14 +46,42 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_store`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryStoreError {
     /// The slots of the keywords could not be allocated.
-    #[error(transparent)]
-    Dovecot(#[from] MaildirDovecotStoreError),
+    Dovecot(MaildirDovecotStoreError),
     /// A filesystem request of the delivery failed.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dovecot(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryStoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Dovecot(err) => err.source(),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirDovecotStoreError> for MaildirEntryStoreError {
+    fn from(err: MaildirDovecotStoreError) -> Self {
+        Self::Dovecot(err)
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryStoreError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Successful output of [`maildir_entry_store`].

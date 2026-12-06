@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#e32fb31901ea0fc783e976f1be5fc8f1aa1c54a4"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
 
 [[package]]
 name = "io-maildir"
@@ -356,7 +356,6 @@ dependencies = [
  "mail-parser",
  "pimalaya-stream",
  "tempfile",
- "thiserror",
 ]
 
 [[package]]
@@ -462,7 +461,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#557d35f4646fa062b73fdf5afa4fa429a0b191ac"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#f204308a3926049ab7270cb907726f9ce1cee745"
 dependencies = [
  "anyhow",
  "io-free",

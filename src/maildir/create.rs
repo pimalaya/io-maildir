@@ -9,11 +9,12 @@
 //! client.maildir_create("inbox").unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::collections::BTreeSet;
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at},
@@ -23,14 +24,39 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_create`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirCreateError {
     /// The name resolves outside the store or onto a subdirectory.
-    #[error("Maildir create failed: `{0}` names neither the store root nor a folder below it")]
     NotAFolder(MaildirPath),
     /// A directory could not be created.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirCreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAFolder(name) => write!(
+                f,
+                "Maildir create failed: `{name}` names neither the store root nor a folder below it"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirCreateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirCreateError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Creates the Maildir `name` resolves to under `store`, together with

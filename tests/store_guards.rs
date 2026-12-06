@@ -1,6 +1,6 @@
 #![cfg(feature = "std")]
 
-use std::{fs, path::Path};
+use std::{error::Error, fs, path::Path};
 
 use io_maildir::{
     client::{MaildirClient, MaildirClientStd},
@@ -13,6 +13,20 @@ fn maildir_at(path: &Path) {
     for subdir in ["cur", "new", "tmp"] {
         fs::create_dir_all(path.join(subdir)).unwrap();
     }
+}
+
+/// The messages of `err` and of every source under it, one level each.
+fn chain(err: &dyn Error) -> String {
+    let mut chain = err.to_string();
+    let mut source = err.source();
+
+    while let Some(err) = source {
+        chain.push_str(": ");
+        chain.push_str(&err.to_string());
+        source = err.source();
+    }
+
+    chain
 }
 
 fn client(root: &Path) -> MaildirClientStd {
@@ -160,10 +174,7 @@ fn an_unreadable_entry_among_three_is_returned_with_its_error() {
     let a = client.maildir_load("A").unwrap();
     let entries: Vec<_> = client.entry_list(&a).unwrap().into_iter().collect();
     let read = client.entry_read_readable(&a, &entries).unwrap();
-    let err = client
-        .entry_read_many(&a, &entries)
-        .unwrap_err()
-        .to_string();
+    let err = chain(&client.entry_read_many(&a, &entries).unwrap_err());
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -172,7 +183,7 @@ fn an_unreadable_entry_among_three_is_returned_with_its_error() {
     assert_eq!(read.unreadable.len(), 1);
 
     let unreadable = &read.unreadable[0];
-    let error = unreadable.error.to_string();
+    let error = chain(&unreadable.error);
     assert_eq!(unreadable.entry.id(), Some("2.host"));
     assert!(error.contains("2.host:2,S"), "{error}");
     assert!(error.contains("ermission denied"), "{error}");
@@ -213,7 +224,7 @@ fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
     assert_eq!(listing.unreadable.len(), 1);
 
     let unreadable = &listing.unreadable[0];
-    let error = unreadable.error.to_string();
+    let error = chain(&unreadable.error);
     assert!(unreadable.path.as_str().ends_with("/Locked"));
     assert!(matches!(unreadable.error.err, FsError::PermissionDenied));
     assert!(error.contains("Locked"), "{error}");
@@ -259,7 +270,7 @@ fn loading_an_unsearchable_folder_names_the_permission_error() {
         return;
     }
 
-    let err = client(root).maildir_load("Locked").unwrap_err().to_string();
+    let err = chain(&client(root).maildir_load("Locked").unwrap_err());
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(err.contains("Locked/cur"), "{err}");

@@ -163,3 +163,14 @@ A keyword SHALL be matched to a name the `dovecot-keywords` file holds without r
 - GIVEN a `dovecot-keywords` file naming `a` `$Forwarded`
 - WHEN `$forwarded` is added to an entry
 - THEN the entry gains the letter `a` and the file is not rewritten
+
+
+### Requirement: A flag write replaces no other entry
+
+A flag write whose rename changes the entry's path SHALL first probe the new name, and SHALL fail with `AlreadyExists` naming it when anything is there, both files left as they were: two files under one unique name, which only another program can make, never cost one of them. A rename keeping the path asks no probe. As for a delivery, the probe narrows but does not close the race with another process taking the name between the probe and the rename.
+
+#### Scenario: Two files under one unique name
+
+- GIVEN `new/abc` holding A and `cur/abc:2,S` holding B, on Unix
+- WHEN `S` is added to `abc`
+- THEN the write fails with `AlreadyExists` naming `cur/abc:2,S`, which still holds B, and `new/abc` still holds A

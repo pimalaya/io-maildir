@@ -13,6 +13,8 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
 use io_free::{
@@ -20,7 +22,6 @@ use io_free::{
     io::Io,
 };
 use log::{debug, warn};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at, is_kind},
@@ -30,11 +31,32 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_list`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirListError {
     /// The host interrupted a request.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirListError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirListError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// The Maildirs [`maildir_list`] found, and the folders it could not

@@ -13,9 +13,10 @@
 //! println!("{} bytes at {}", entry.contents().len(), entry.path());
 //! ```
 
+use core::{error::Error, fmt};
+
 use io_free::io::Io;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at},
@@ -30,14 +31,42 @@ use crate::{
 };
 
 /// Failure causes of [`maildir_entry_get`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MaildirEntryGetError {
     /// The entry could not be located.
-    #[error(transparent)]
-    Locate(#[from] MaildirEntryLocateError),
+    Locate(MaildirEntryLocateError),
     /// The entry could not be read.
-    #[error(transparent)]
-    Fs(#[from] MaildirFsError),
+    Fs(MaildirFsError),
+}
+
+impl fmt::Display for MaildirEntryGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Locate(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirEntryGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Locate(err) => err.source(),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirEntryLocateError> for MaildirEntryGetError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::Locate(err)
+    }
+}
+
+impl From<MaildirFsError> for MaildirEntryGetError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Locates the entry `id` of `maildir` and reads its contents.

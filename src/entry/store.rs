@@ -35,7 +35,8 @@ use log::{debug, trace};
 
 use crate::{
     coroutine::{
-        MaildirFsError, MaildirIo, dir_sync, file_sync, tmp_file_create, tmp_file_write, tmp_rename,
+        MaildirFsError, MaildirIo, dir_sync, tmp_file_create, tmp_file_sync, tmp_file_write,
+        tmp_rename,
     },
     dovecot::{dovecot_allocate, store::MaildirDovecotStoreError},
     entry::{MaildirUnique, headers::inject_keywords, mint_id},
@@ -106,7 +107,8 @@ pub struct MaildirEntryStoreOutput {
 /// naming it, the file under `tmp/` removed. The name is probed just
 /// before the rename, which narrows but does not close the race with
 /// another process taking it. Each store needs a `unique` given to no
-/// other operation.
+/// other operation. A write, a flush or a rename failing removes the
+/// file under `tmp/` too.
 ///
 /// Its custom keywords are kept as `options` say: written in the
 /// keyword header of the message, given the slot letters of the
@@ -152,7 +154,7 @@ pub async fn maildir_entry_store<V: MaildirIo>(
 
     tmp_file_create(io, &maildir.tmp(), &tmp).await?;
     tmp_file_write(io, &tmp, contents).await?;
-    file_sync(io, &tmp).await?;
+    tmp_file_sync(io, &tmp).await?;
     tmp_rename(io, &tmp, &path).await?;
     dir_sync(io, &dir).await?;
 
@@ -312,6 +314,112 @@ mod tests {
         };
         assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
         assert_eq!(err.path.as_str(), tmp);
+    }
+
+    #[test]
+    fn a_sync_failing_removes_the_tmp_file() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let steps = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).done(),
+        ];
+
+        let MaildirEntryStoreError::Fs(err) = store_new(&steps).unwrap_err() else {
+            panic!("expected a filesystem error");
+        };
+        assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+        assert_eq!(err.path.as_str(), tmp);
+    }
+
+    #[test]
+    fn a_rename_failing_removes_the_tmp_file() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let path = "root/new/1.#4M2P3.host";
+        let steps = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).done(),
+            Ask::meta(path).fail(FsError::NotFound),
+            Ask::rename(tmp, path).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).done(),
+        ];
+
+        let MaildirEntryStoreError::Fs(err) = store_new(&steps).unwrap_err() else {
+            panic!("expected a filesystem error");
+        };
+        assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+        assert_eq!(err.path.as_str(), tmp);
+    }
+
+    #[test]
+    fn a_tmp_file_that_cannot_be_removed_keeps_the_error_of_the_delivery() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let path = "root/new/1.#4M2P3.host";
+        let sync = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).fail(FsError::failed(fmt::Error)),
+        ];
+        let rename = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).done(),
+            Ask::meta(path).fail(FsError::NotFound),
+            Ask::rename(tmp, path).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).fail(FsError::failed(fmt::Error)),
+        ];
+
+        for steps in [&sync[..], &rename[..]] {
+            let MaildirEntryStoreError::Fs(err) = store_new(steps).unwrap_err() else {
+                panic!("expected a filesystem error");
+            };
+            assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+            assert_eq!(err.path.as_str(), tmp);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_sync_or_rename_leaves_the_tmp_file() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let path = "root/new/1.#4M2P3.host";
+        let sync = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).fail(FsError::Interrupted),
+        ];
+        let rename = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).done(),
+            Ask::meta(path).fail(FsError::NotFound),
+            Ask::rename(tmp, path).fail(FsError::Interrupted),
+        ];
+
+        for steps in [&sync[..], &rename[..]] {
+            let MaildirEntryStoreError::Fs(err) = store_new(steps).unwrap_err() else {
+                panic!("expected a filesystem error");
+            };
+            assert!(err.is_interrupted(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_removal_of_the_tmp_file_interrupts_the_delivery() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let steps = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"hello").done(),
+            Ask::file_sync(tmp).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).fail(FsError::Interrupted),
+        ];
+
+        let MaildirEntryStoreError::Fs(err) = store_new(&steps).unwrap_err() else {
+            panic!("expected a filesystem error");
+        };
+        assert!(err.is_interrupted(), "{err:?}");
     }
 
     #[test]

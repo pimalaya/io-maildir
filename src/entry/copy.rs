@@ -42,7 +42,7 @@ use log::debug;
 
 use crate::{
     coroutine::{
-        MaildirFsError, MaildirIo, at, dir_sync, file_sync, tmp_discard, tmp_file_create,
+        MaildirFsError, MaildirIo, at, dir_sync, tmp_discard, tmp_file_create, tmp_file_sync,
         tmp_rename,
     },
     dovecot::{
@@ -134,7 +134,8 @@ impl From<MaildirFsError> for MaildirEntryCopyError {
 /// [`FsError::AlreadyExists`] naming it, the file under `tmp/` removed.
 /// The name is probed just before the rename, which narrows but does not
 /// close the race with another process taking it. Each copy needs a
-/// `unique` given to no other operation.
+/// `unique` given to no other operation. A copy of the bytes, a flush or
+/// a rename failing removes the file under `tmp/` too.
 ///
 /// With [`MaildirOptions::dovecot_keywords`] set, the keyword letters of
 /// a copy landing in `cur/` of another Maildir are renamed through the
@@ -173,7 +174,7 @@ pub async fn maildir_entry_copy<V: MaildirIo>(
         return Err(at(&located.path)(err).into());
     }
 
-    file_sync(io, &tmp).await?;
+    tmp_file_sync(io, &tmp).await?;
     tmp_rename(io, &tmp, &path).await?;
     dir_sync(io, &target.subdir(&subdir)).await?;
 
@@ -352,6 +353,78 @@ mod tests {
         };
         assert!(matches!(err.err, FsError::NotFound), "{err:?}");
         assert_eq!(err.path.as_str(), path);
+    }
+
+    #[test]
+    fn a_sync_failing_removes_the_tmp_file() {
+        let path = "root/src/cur/abc:2,S";
+        let staged = "root/dst/tmp/1.#4M2P3.host";
+        let mut steps = locate("abc", path);
+        steps.extend([
+            Ask::file_create(staged).done(),
+            Ask::file_copy(path, staged).done(),
+            Ask::file_sync(staged).fail(FsError::PermissionDenied),
+            Ask::file_remove(staged).done(),
+        ]);
+
+        let MaildirEntryCopyError::Fs(err) = copy(&steps).unwrap_err() else {
+            panic!("expected a filesystem error");
+        };
+        assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+        assert_eq!(err.path.as_str(), staged);
+    }
+
+    #[test]
+    fn a_rename_failing_removes_the_tmp_file() {
+        let path = "root/src/cur/abc:2,S";
+        let staged = "root/dst/tmp/1.#4M2P3.host";
+        let final_path = "root/dst/cur/1.#4M2P3.host:2,S";
+        let mut steps = locate("abc", path);
+        steps.extend([
+            Ask::file_create(staged).done(),
+            Ask::file_copy(path, staged).done(),
+            Ask::file_sync(staged).done(),
+            Ask::meta(final_path).fail(FsError::NotFound),
+            Ask::rename(staged, final_path).fail(FsError::PermissionDenied),
+            Ask::file_remove(staged).done(),
+        ]);
+
+        let MaildirEntryCopyError::Fs(err) = copy(&steps).unwrap_err() else {
+            panic!("expected a filesystem error");
+        };
+        assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+        assert_eq!(err.path.as_str(), staged);
+    }
+
+    #[test]
+    fn a_tmp_file_that_cannot_be_removed_keeps_the_error_of_the_copy() {
+        let path = "root/src/cur/abc:2,S";
+        let staged = "root/dst/tmp/1.#4M2P3.host";
+        let final_path = "root/dst/cur/1.#4M2P3.host:2,S";
+        let mut sync = locate("abc", path);
+        sync.extend([
+            Ask::file_create(staged).done(),
+            Ask::file_copy(path, staged).done(),
+            Ask::file_sync(staged).fail(FsError::PermissionDenied),
+            Ask::file_remove(staged).fail(FsError::failed(fmt::Error)),
+        ]);
+        let mut rename = locate("abc", path);
+        rename.extend([
+            Ask::file_create(staged).done(),
+            Ask::file_copy(path, staged).done(),
+            Ask::file_sync(staged).done(),
+            Ask::meta(final_path).fail(FsError::NotFound),
+            Ask::rename(staged, final_path).fail(FsError::PermissionDenied),
+            Ask::file_remove(staged).fail(FsError::failed(fmt::Error)),
+        ]);
+
+        for steps in [sync, rename] {
+            let MaildirEntryCopyError::Fs(err) = copy(&steps).unwrap_err() else {
+                panic!("expected a filesystem error");
+            };
+            assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+            assert_eq!(err.path.as_str(), staged);
+        }
     }
 
     #[test]

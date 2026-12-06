@@ -202,6 +202,27 @@ pub(crate) async fn tmp_file_write<V: MaildirIo>(
     Err(err)
 }
 
+/// Flushes `tmp`, the file this operation wrote under `tmp/`, to stable
+/// storage.
+///
+/// A flush failing but for an interruption removes the file, as
+/// [`tmp_discard`] does, before failing naming it.
+pub(crate) async fn tmp_file_sync<V: MaildirIo>(
+    io: Io<V>,
+    tmp: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    let err = match io.file_sync(tmp.as_str()).await {
+        Ok(()) => return Ok(()),
+        Err(err) => at(tmp)(err),
+    };
+
+    if !err.is_interrupted() {
+        tmp_discard(io, tmp).await?;
+    }
+
+    Err(err)
+}
+
 /// Fails with [`FsError::AlreadyExists`] naming `path` when something is
 /// there, symbolic links followed.
 ///
@@ -226,7 +247,7 @@ pub(crate) async fn path_free<V: MaildirIo>(
 /// the delivery fails naming `path`.
 ///
 /// A `path` that is `tmp` itself, a delivery into `tmp/`, is renamed
-/// onto itself, which changes nothing.
+/// onto itself, which changes nothing. The rename is [`tmp_replace`]'s.
 pub(crate) async fn tmp_rename<V: MaildirIo>(
     io: Io<V>,
     tmp: &MaildirFsPath,
@@ -241,19 +262,42 @@ pub(crate) async fn tmp_rename<V: MaildirIo>(
         return Err(err);
     }
 
-    rename(io, tmp, path).await
+    tmp_replace(io, tmp, path).await
 }
 
-/// Removes `tmp`, the file a failed delivery wrote under `tmp/`.
+/// Renames `tmp`, the file this operation wrote under `tmp/`, onto
+/// `path`, replacing a file there.
+///
+/// A rename failing but for an interruption removes `tmp`, as
+/// [`tmp_discard`] does, before failing naming it.
+pub(crate) async fn tmp_replace<V: MaildirIo>(
+    io: Io<V>,
+    tmp: &MaildirFsPath,
+    path: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    let err = match rename(io, tmp, path).await {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if !err.is_interrupted() {
+        tmp_discard(io, tmp).await?;
+    }
+
+    Err(err)
+}
+
+/// Removes `tmp`, the file a failed operation wrote under `tmp/`.
 ///
 /// A removal failing leaves a stray file in `tmp/`, which is no message:
-/// it is logged, and only an interruption fails.
+/// it is logged, and only an interruption fails. A file already gone is
+/// removed.
 pub(crate) async fn tmp_discard<V: MaildirIo>(
     io: Io<V>,
     tmp: &MaildirFsPath,
 ) -> Result<(), MaildirFsError> {
     match io.file_remove(tmp.as_str()).await {
-        Ok(()) => Ok(()),
+        Ok(()) | Err(FsError::NotFound) => Ok(()),
         Err(FsError::Interrupted) => Err(at(tmp)(FsError::Interrupted)),
         Err(err) => {
             warn!("could not remove {tmp}: {err}");
@@ -270,14 +314,6 @@ pub(crate) async fn rename<V: MaildirIo>(
 ) -> Result<(), MaildirFsError> {
     let reply = io.path_rename(from.as_str(), to.as_str()).await;
     reply.map_err(at(from))
-}
-
-/// Flushes the file `path` to stable storage.
-pub(crate) async fn file_sync<V: MaildirIo>(
-    io: Io<V>,
-    path: &MaildirFsPath,
-) -> Result<(), MaildirFsError> {
-    io.file_sync(path.as_str()).await.map_err(at(path))
 }
 
 /// Flushes the directory `path` to stable storage.

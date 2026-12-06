@@ -27,8 +27,8 @@ use log::debug;
 
 use crate::{
     coroutine::{
-        MaildirFsError, MaildirIo, at, dir_sync, file_sync, is_kind, rename, tmp_file_create,
-        tmp_file_write,
+        MaildirFsError, MaildirIo, at, dir_sync, is_kind, tmp_file_create, tmp_file_sync,
+        tmp_file_write, tmp_replace,
     },
     dovecot::{FILENAME, load::MaildirDovecotLoadError, utils::rewrite_dovecot_keywords},
     entry::{MaildirUnique, mint_id},
@@ -92,7 +92,8 @@ impl From<MaildirDovecotLoadError> for MaildirDovecotStoreError {
 /// store with
 /// [`FsError::AlreadyExists`](io_free::fs::FsError::AlreadyExists)
 /// naming it; the content is then written into it. A `tmp/` gone since
-/// the load is created again, once.
+/// the load is created again, once. A write, a flush or a rename failing
+/// removes the temporary file, the keyword file left as it was.
 pub async fn maildir_dovecot_store<V: MaildirIo>(
     io: Io<V>,
     maildir: &Maildir,
@@ -115,8 +116,8 @@ pub async fn maildir_dovecot_store<V: MaildirIo>(
     let tmp = maildir.tmp().join(&mint_id(unique, maildir.separator));
     tmp_file_create(io, &maildir.tmp(), &tmp).await?;
     tmp_file_write(io, &tmp, text.into_bytes()).await?;
-    file_sync(io, &tmp).await?;
-    rename(io, &tmp, &path).await?;
+    tmp_file_sync(io, &tmp).await?;
+    tmp_replace(io, &tmp, &path).await?;
     dir_sync(io, maildir.path()).await?;
 
     debug!("stored dovecot keywords");
@@ -281,6 +282,78 @@ mod tests {
         let table = table(&[('a', "Work")]);
         let coroutine = maildir_dovecot_store(IO, &maildir, &table, &unique);
         script(coroutine, &steps).unwrap();
+    }
+
+    /// Stores the keyword `Work` over no keyword file, answered `steps`
+    /// once the file is found missing.
+    fn store_work(steps: &[Step]) -> MaildirFsError {
+        let mut all = vec![Ask::meta("root/dovecot-keywords").fail(FsError::NotFound)];
+        all.extend_from_slice(steps);
+
+        let maildir = maildir();
+        let unique = unique();
+        let table = table(&[('a', "Work")]);
+        let coroutine = maildir_dovecot_store(IO, &maildir, &table, &unique);
+
+        match script(coroutine, &all).unwrap_err() {
+            MaildirDovecotStoreError::Fs(err) => err,
+            err => panic!("expected a filesystem error, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sync_failing_removes_the_tmp_file() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let steps = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"0 Work\n").done(),
+            Ask::file_sync(tmp).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).done(),
+        ];
+
+        let err = store_work(&steps);
+        assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+        assert_eq!(err.path.as_str(), tmp);
+    }
+
+    #[test]
+    fn a_rename_failing_removes_the_tmp_file() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let steps = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"0 Work\n").done(),
+            Ask::file_sync(tmp).done(),
+            Ask::rename(tmp, "root/dovecot-keywords").fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).done(),
+        ];
+
+        let err = store_work(&steps);
+        assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+        assert_eq!(err.path.as_str(), tmp);
+    }
+
+    #[test]
+    fn a_tmp_file_that_cannot_be_removed_keeps_the_error_of_the_store() {
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let sync = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"0 Work\n").done(),
+            Ask::file_sync(tmp).fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).fail(FsError::failed(fmt::Error)),
+        ];
+        let rename = [
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"0 Work\n").done(),
+            Ask::file_sync(tmp).done(),
+            Ask::rename(tmp, "root/dovecot-keywords").fail(FsError::PermissionDenied),
+            Ask::file_remove(tmp).fail(FsError::failed(fmt::Error)),
+        ];
+
+        for steps in [&sync[..], &rename[..]] {
+            let err = store_work(steps);
+            assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+            assert_eq!(err.path.as_str(), tmp);
+        }
     }
 
     #[test]

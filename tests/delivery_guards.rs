@@ -203,3 +203,44 @@ fn a_tmp_pruned_after_load_is_made_again_by_a_delivery() {
     assert!(stored.path.as_str().ends_with(":2,a"), "{}", stored.path);
     assert!(names(&root.join("B/tmp")).is_empty());
 }
+
+/// Skipped for root, who writes through any mode.
+#[cfg(unix)]
+#[test]
+fn a_delivery_failing_at_its_rename_leaves_tmp_empty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    maildir_at(&root.join("A"));
+    maildir_at(&root.join("B"));
+    fs::write(root.join("A/cur/1.src:2,S"), b"source").unwrap();
+    let cur = root.join("B/cur");
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o555)).unwrap();
+
+    if fs::write(cur.join("probe"), b"").is_ok() {
+        return;
+    }
+
+    let mut client = Repeating::new(root);
+    let a = client.maildir_load("A").unwrap();
+    let b = client.maildir_load("B").unwrap();
+    let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
+    let subdir = MaildirSubdir::Cur;
+
+    let stored = client.entry_store(&b, subdir.clone(), &seen, b"target".to_vec());
+    let err = clash(stored.unwrap_err());
+    assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+    assert!(names(&root.join("B/tmp")).is_empty());
+
+    let copied = client.entry_copy("1.src", &a, &b, None);
+    let err = clash(copied.unwrap_err());
+    assert!(matches!(err.err, FsError::PermissionDenied), "{err:?}");
+    assert!(names(&root.join("B/tmp")).is_empty());
+
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stored = client.entry_store(&b, subdir, &seen, b"target".to_vec());
+    assert_eq!(fs::read(stored.unwrap().path.as_str()).unwrap(), b"target");
+    assert_eq!(fs::read(root.join("A/cur/1.src:2,S")).unwrap(), b"source");
+}

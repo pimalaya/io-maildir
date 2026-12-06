@@ -462,7 +462,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#0d79cfe96d2f6c1ddc678a998d592d070c023ae1"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#557d35f4646fa062b73fdf5afa4fa429a0b191ac"
 dependencies = [
  "anyhow",
  "io-free",

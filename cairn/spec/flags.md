@@ -20,9 +20,9 @@ Flags SHALL be carried as letters following the `:2,` marker of the entry filena
 
 ### Requirement: The info separator belongs to the store
 
-The character opening the info section SHALL be the `separator` of the `MaildirStore`, the colon unless set otherwise, and every `Maildir` and `MaildirEntry` coming from a store SHALL carry it. Names SHALL be written and split with that character alone, whatever the platform the crate was built for: the core holds no target-specific code, so it builds for any target, and a store kept with `;` or `!` on a filesystem reserving the colon is read the same everywhere. A handle built by hand (`Maildir::from_path`, `MaildirEntry::from_path`) SHALL take the colon. `MaildirClient::new` SHALL set `;` on Windows and the colon elsewhere.
+The character opening the info section SHALL be the `separator` of the `MaildirStore`, the colon unless set otherwise, and every `Maildir` and `MaildirEntry` coming from a store SHALL carry it. Names SHALL be written and split with that character alone, whatever the platform the crate was built for: the core holds no target-specific code, so it builds for any target, and a store kept with `;` or `!` on a filesystem reserving the colon is read the same everywhere. A handle built by hand (`Maildir::from_path`, `MaildirEntry::from_path`) SHALL take the colon. `MaildirClientStd::new` SHALL set `;` on Windows and the colon elsewhere.
 
-A store whose separator is not the colon sits on a filesystem that reserves the colon and takes the backslash as a path separator. In such a store an entry id holding `\` or `:` SHALL be refused as NotFound before any I/O, and a folder name holding `\` SHALL be refused with `NotAFolder`.
+A store whose separator is not the colon sits on a filesystem that reserves the colon and takes the backslash as a path separator. In such a store an entry id holding `\` or `:` SHALL be refused as NotFound before any request, and a folder name holding `\` SHALL be refused with `NotAFolder`.
 
 #### Scenario: A store kept with a semicolon
 
@@ -98,7 +98,7 @@ Only an info section starting `2,` SHALL be read as flags. Any other info sectio
 
 ### Requirement: A copy or move keeps the keywords, not the letters
 
-With `dovecot_keywords` set, a copy or a move across Maildirs SHALL rename the keyword letters of the delivered entry through the target's own `dovecot-keywords` file, allocating slots there as a store does, so every keyword keeps its meaning. A letter the source file does not name SHALL be dropped. Without `dovecot_keywords`, the letters SHALL be carried verbatim.
+With `MaildirOptions::dovecot_keywords` set, a copy or a move landing in `cur/` of another Maildir SHALL deliver the entry under the keyword letters of the target's own `dovecot-keywords` file, slots allocated there as a store does before the delivery, so every keyword keeps its meaning and no reader sees the source's letters in the target. A letter the source file does not name SHALL be dropped. Without the option, the letters SHALL be carried verbatim.
 
 #### Scenario: Two Maildirs numbering their keywords apart
 
@@ -108,13 +108,19 @@ With `dovecot_keywords` set, a copy or a move across Maildirs SHALL rename the k
 
 ### Requirement: A transfer needs the source's keyword file
 
-With `dovecot_keywords` set, a copy or a move of an entry carrying keyword letters SHALL fail, the entry untouched and nothing delivered, when the source's `dovecot-keywords` file cannot be read. An entry carrying no keyword letter SHALL be transferred without reading it, and a source holding no such file names no letter.
+With `MaildirOptions::dovecot_keywords` set, a copy or a move of an entry carrying keyword letters SHALL fail, the entry untouched and nothing delivered, when the source's `dovecot-keywords` file cannot be read. An entry carrying no keyword letter SHALL be transferred without reading it, and a source holding no such file names no letter. An entry whose letters the source file names none of SHALL be transferred without reading the target's file, its letters dropped.
 
 #### Scenario: A source file that cannot be read
 
 - GIVEN a source whose `dovecot-keywords` file cannot be read and an entry `:2,Sa` in it
 - WHEN it is copied or moved to another Maildir
 - THEN the transfer fails, the entry keeps its name and the target holds nothing new
+
+#### Scenario: Letters the source file does not name, a target file that cannot be read
+
+- GIVEN a source naming `a` `Work`, an entry `:2,Sz` in it, and a target whose `dovecot-keywords` file cannot be read
+- WHEN it is copied, then moved, to the target
+- THEN both land in the target's `cur/` as `<id>:2,S`, the target file untouched
 
 ### Requirement: A keyword that would not read back is not written
 
@@ -134,7 +140,7 @@ A keyword SHALL reach the `dovecot-keywords` file or the keyword header only whe
 
 ### Requirement: The keyword file is rewritten whole or not at all
 
-`MaildirDovecotStore` SHALL read the `dovecot-keywords` file before writing it, and replace only its slots `a` to `z` (indices 0 to 25) by the given table, keeping in place every line naming a higher index. A file that is not UTF-8, or holds a non-blank line that is not `<index> <name>`, SHALL be refused (`Malformed`) and left as it is, nothing written: the slots such a line stands for are unknown, so no letter is safe to hand out. Reading stays lenient and skips such a line. The new content SHALL be written under the Maildir's `tmp/` with a minted name, flushed, and renamed over the file, so a reader sees the old file or the new one. A copy or a move SHALL allocate the target's slots before the delivery, so a refused file fails it before anything lands.
+`maildir_dovecot_store` SHALL read the `dovecot-keywords` file before writing it, and replace only its slots `a` to `z` (indices 0 to 25) by the given table, keeping in place every line naming a higher index. A file that is not UTF-8, or holds a non-blank line that is not `<index> <name>`, SHALL be refused (`Malformed`) and left as it is, nothing written: the slots such a line stands for are unknown, so no letter is safe to hand out. Reading stays lenient and skips such a line. The new content SHALL be written under the Maildir's `tmp/` with a name minted from the `MaildirUnique` of the call, flushed, and renamed over the file, so a reader sees the old file or the new one. A copy or a move SHALL allocate the target's slots before the delivery, so a refused file fails it before anything lands.
 
 #### Scenario: A file holding indices beyond the letters
 

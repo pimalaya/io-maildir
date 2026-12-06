@@ -20,12 +20,12 @@ Listing SHALL descend only into children that are directories (a symlink to one 
 
 ### Requirement: One unreadable folder does not stop the listing
 
-`MaildirClient::list_maildirs` SHALL list the rest of the store past a folder, a folder entry or a folder link it cannot read, and SHALL return each in its `MaildirListing::unreadable` as a `MaildirUnreadableFolder { path, error }`. A folder gone when read and a link to a folder the walk already reached SHALL be no failure. `MaildirClient::read_readable_entries` SHALL likewise read the rest past an entry it cannot read, and SHALL return each in its `MaildirEntriesRead::unreadable` as a `MaildirUnreadableEntry { entry, error }`, in the order the entries were given, where `read_entries` fails naming the entry's path. Every filesystem failure the client reports SHALL name the path it failed on.
+`maildir_list` SHALL list the rest of the store past a folder or a folder link it cannot read, and SHALL return each in its `MaildirListing::unreadable` as a `MaildirUnreadableFolder { path, error }`, probing the `cur`, `new` and `tmp` of a folder it cannot read one by one. A folder gone when read and a link to a folder the walk already reached SHALL be no failure. `maildir_entry_read_readable` SHALL likewise read the rest past an entry it cannot read, and SHALL return each in its `MaildirEntriesRead::unreadable` as a `MaildirUnreadableEntry { entry, error }`, in the order the entries were given, where `maildir_entry_read_many` fails naming the entry's path. Only an interruption SHALL end either. Every filesystem failure a coroutine reports SHALL name the path it failed on.
 
 #### Scenario: An unreadable message among three
 
 - GIVEN a Maildir holding three messages, the file of one unreadable to the user
-- WHEN `read_readable_entries` reads the three
+- WHEN `maildir_entry_read_readable` reads the three
 - THEN its `entries` hold the two others, and its `unreadable` holds the third's entry and the permission error naming its path
 
 ### Requirement: A symlink back into the walk is not followed twice
@@ -40,4 +40,6 @@ The listing SHALL skip a symlink whose target is a folder the walk already reach
 
 ### Requirement: Loading a folder that cannot be searched names the error
 
-`MaildirClient::load_maildir` SHALL report a `cur`, `new` or `tmp` subdirectory it cannot stat for another reason than its absence (a permission error) as that I/O error naming the path, not as a missing subdirectory.
+`maildir_load` SHALL report a `cur`, `new` or `tmp` subdirectory it cannot read the metadata of for another reason than its absence (a permission error) as that error naming the path, not as a missing subdirectory.
+
+A subdirectory replaced by a file after the load SHALL read as an empty one: pimalaya-stream answers the `ENOTDIR` of reading it as `NotFound`, so a listing or a lookup finds nothing there and fails no more than for a missing subdirectory.

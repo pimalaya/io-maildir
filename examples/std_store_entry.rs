@@ -7,7 +7,11 @@
 //! ```
 
 use io_maildir::{
-    client::MaildirClient, flag::MaildirFlags, maildir::MaildirSubdir, path::MaildirFsPath,
+    client::{MaildirClient, MaildirClientStd},
+    entry::store::MaildirEntryStoreOutput,
+    flag::MaildirFlags,
+    maildir::MaildirSubdir,
+    path::MaildirFsPath,
 };
 use tempfile::tempdir;
 
@@ -17,20 +21,16 @@ fn main() {
     let tmp = tempdir().unwrap();
     let root = MaildirFsPath::new(tmp.path().to_string_lossy().into_owned());
 
-    let client = MaildirClient::new(root);
+    let mut client = MaildirClientStd::new(root);
 
-    client.create_maildir("inbox").unwrap();
-    let maildir = client.load_maildir("inbox").unwrap();
+    client.maildir_create("inbox").unwrap();
+    let maildir = client.maildir_load("inbox").unwrap();
 
     let contents = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Hello\r\n\r\nHello, world!\r\n".to_vec();
 
-    let (id, path) = client
-        .store(
-            maildir,
-            MaildirSubdir::New,
-            MaildirFlags::default(),
-            contents,
-        )
+    let flags = MaildirFlags::default();
+    let MaildirEntryStoreOutput { id, path } = client
+        .entry_store(&maildir, MaildirSubdir::New, &flags, contents)
         .unwrap();
 
     println!("Stored entry:");

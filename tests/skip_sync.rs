@@ -1,64 +1,42 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{fs, path::Path};
 
+use io_free::{fs::Fs, io::Io};
 use io_maildir::{
-    client::MaildirClient,
-    coroutine::{MaildirCoroutine, MaildirCoroutineState, MaildirReply, MaildirYield},
-    entry::store::MaildirEntryStoreError,
+    client::{MaildirClient, MaildirClientStd},
+    coroutine::MaildirFsError,
+    entry::store::MaildirEntryStoreOutput,
     flag::MaildirFlags,
     maildir::MaildirSubdir,
     path::MaildirFsPath,
 };
 use tempfile::tempdir;
 
-/// Asks for a file sync then a directory sync of `path`.
-struct Syncs {
-    path: MaildirFsPath,
-    step: u8,
-}
-
-impl MaildirCoroutine for Syncs {
-    type Yield = MaildirYield;
-    type Return = Result<(), MaildirEntryStoreError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        let paths = BTreeSet::from([self.path.clone()]);
-        self.step += 1;
-
-        match (self.step, arg) {
-            (1, None) => MaildirCoroutineState::Yielded(MaildirYield::WantsFileSync(paths)),
-            (2, Some(MaildirReply::FileSync)) => {
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirSync(paths))
-            }
-            (3, Some(MaildirReply::DirSync)) => MaildirCoroutineState::Complete(Ok(())),
-            (_, arg) => {
-                let err = MaildirEntryStoreError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-fn syncs(root: &Path) -> Syncs {
+/// Asks for a file sync then a directory sync of `root/missing`.
+async fn syncs(io: Io<Fs>, root: &Path) -> Result<(), MaildirFsError> {
     let path = root.join("missing").to_string_lossy().into_owned();
     let path = MaildirFsPath::from(path);
-    Syncs { path, step: 0 }
+    let fail = |err| MaildirFsError::new(path.clone(), err);
+
+    io.file_sync(path.as_str()).await.map_err(fail)?;
+    io.dir_sync(path.as_str()).await.map_err(fail)?;
+    Ok(())
 }
 
 #[test]
 fn skip_sync_acknowledges_the_requests_without_touching_the_path() {
     let dir = tempdir().unwrap();
-    let mut client = MaildirClient::new(dir.path().to_string_lossy().into_owned());
+    let mut client = MaildirClientStd::new(dir.path().to_string_lossy().into_owned());
 
-    let err = client.run(syncs(dir.path())).unwrap_err().to_string();
+    let err = client
+        .run(syncs(Io::new(), dir.path()))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("missing"), "{err}");
 
     client.skip_sync = true;
-    client.run(syncs(dir.path())).unwrap();
+    client.run(syncs(Io::new(), dir.path())).unwrap();
 }
 
 #[test]
@@ -69,15 +47,15 @@ fn a_delivery_completes_with_and_without_the_flushes() {
             fs::create_dir_all(dir.path().join(subdir)).unwrap();
         }
 
-        let mut client = MaildirClient::new(dir.path().to_string_lossy().into_owned());
+        let mut client = MaildirClientStd::new(dir.path().to_string_lossy().into_owned());
         client.skip_sync = skip_sync;
-        let maildir = client.load_maildir("").unwrap();
+        let maildir = client.maildir_load("").unwrap();
 
-        let (_, path) = client
-            .store(
-                maildir,
+        let MaildirEntryStoreOutput { path, .. } = client
+            .entry_store(
+                &maildir,
                 MaildirSubdir::New,
-                MaildirFlags::default(),
+                &MaildirFlags::default(),
                 b"hello".to_vec(),
             )
             .unwrap();

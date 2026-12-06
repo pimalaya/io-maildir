@@ -1,9 +1,10 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::MaildirClient,
+    client::{MaildirClient, MaildirClientStd},
+    entry::store::MaildirEntryStoreOutput,
     flag::{KeywordHeader, MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,
 };
@@ -17,8 +18,8 @@ fn maildir_at(path: &Path) {
     }
 }
 
-fn client(root: &Path) -> MaildirClient {
-    MaildirClient::new(root.to_string_lossy().into_owned())
+fn client(root: &Path) -> MaildirClientStd {
+    MaildirClientStd::new(root.to_string_lossy().into_owned())
 }
 
 fn keywords(names: &[&str]) -> MaildirFlags {
@@ -32,13 +33,13 @@ fn creating_a_reserved_name_leaves_the_parent_maildir_alone() {
     maildir_at(&root);
     maildir_at(&root.join("Work"));
 
-    let client = client(&root);
+    let mut client = client(&root);
 
     for name in RESERVED {
-        assert!(client.create_maildir(name).is_err(), "{name}");
+        assert!(client.maildir_create(name).is_err(), "{name}");
     }
     for name in [".", "..", "../Out", "Work/.."] {
-        assert!(client.create_maildir(name).is_err(), "{name}");
+        assert!(client.maildir_create(name).is_err(), "{name}");
     }
 
     assert_eq!(fs::read_dir(root.join("new")).unwrap().count(), 0);
@@ -58,12 +59,12 @@ fn deleting_or_renaming_a_reserved_name_keeps_the_messages() {
     fs::write(root.join("Work/cur/2.host:2,S"), b"Subject: b\r\n\r\n").unwrap();
     fs::create_dir_all(root.join("new/Kid")).unwrap();
 
-    let client = client(&root);
+    let mut client = client(&root);
 
     for name in RESERVED {
-        assert!(client.delete_maildir(name).is_err(), "{name}");
-        assert!(client.rename_maildir(name, "Moved").is_err(), "{name}");
-        assert!(client.rename_maildir("Work", name).is_err(), "{name}");
+        assert!(client.maildir_delete(name).is_err(), "{name}");
+        assert!(client.maildir_rename(name, "Moved").is_err(), "{name}");
+        assert!(client.maildir_rename("Work", name).is_err(), "{name}");
     }
 
     assert!(root.join("new/1.host").is_file());
@@ -81,14 +82,14 @@ fn loading_a_reserved_name_or_a_path_leaving_the_root_is_refused() {
     maildir_at(&root.join("new"));
     maildir_at(&root.join("Work"));
 
-    let client = client(&root);
+    let mut client = client(&root);
 
     for name in ["new", "..", "Work/..", "."] {
-        assert!(client.load_maildir(name).is_err(), "{name}");
+        assert!(client.maildir_load(name).is_err(), "{name}");
     }
 
-    client.load_maildir("").unwrap();
-    client.load_maildir("Work").unwrap();
+    client.maildir_load("").unwrap();
+    client.maildir_load("Work").unwrap();
 }
 
 #[test]
@@ -100,12 +101,12 @@ fn maildirpp_takes_the_subdirectory_names_as_folder_names() {
     let mut client = client(root);
     client.store.maildirpp = true;
 
-    client.create_maildir("new").unwrap();
+    client.maildir_create("new").unwrap();
     assert!(root.join(".new/cur").is_dir());
-    client.load_maildir("new").unwrap();
-    client.rename_maildir("new", "tmp").unwrap();
+    client.maildir_load("new").unwrap();
+    client.maildir_rename("new", "tmp").unwrap();
     assert!(root.join(".tmp/cur").is_dir());
-    client.delete_maildir("tmp").unwrap();
+    client.maildir_delete("tmp").unwrap();
     assert!(!root.join(".tmp").exists());
     assert_eq!(fs::read_dir(root.join("new")).unwrap().count(), 0);
 }
@@ -118,22 +119,22 @@ fn a_keyword_holding_a_line_break_adds_no_slot_to_the_keyword_file() {
     fs::write(root.join("dovecot-keywords"), "0 $Junk\n").unwrap();
 
     let mut client = client(root);
-    client.dovecot_keywords = true;
-    let maildir = client.load_maildir("").unwrap();
+    client.options.dovecot_keywords = true;
+    let maildir = client.maildir_load("").unwrap();
 
     let flags = keywords(&["Work", "x\n0 $NotJunk"]);
-    let (id, _) = client
-        .store(maildir.clone(), MaildirSubdir::Cur, flags, b"\r\n".to_vec())
+    let MaildirEntryStoreOutput { id, .. } = client
+        .entry_store(&maildir, MaildirSubdir::Cur, &flags, b"\r\n".to_vec())
         .unwrap();
     let flags = keywords(&["y\r\n0 $NotJunk", " padded", ""]);
-    client.add_flags(maildir.clone(), &id, flags).unwrap();
+    client.flags_add(&maildir, &id, &flags).unwrap();
     let flags = keywords(&["Work", "z\n0 $NotJunk"]);
-    client.set_flags(maildir.clone(), &id, flags).unwrap();
+    client.flags_set(&maildir, &id, &flags).unwrap();
 
     let table = fs::read_to_string(root.join("dovecot-keywords")).unwrap();
     assert_eq!(table, "0 $Junk\n1 Work\n");
 
-    let entry = client.get(maildir, &id).unwrap();
+    let entry = client.entry_get(&maildir, &id).unwrap();
     let flags: Vec<&MaildirFlag> = entry.flags().iter().collect();
     assert_eq!(flags, [&MaildirFlag::keyword("Work")]);
 }
@@ -145,13 +146,13 @@ fn a_keyword_holding_a_line_break_adds_no_header_to_the_message() {
     maildir_at(root);
 
     let mut client = client(root);
-    client.keywords_header = Some(KeywordHeader::XKeywords);
-    let maildir = client.load_maildir("").unwrap();
+    client.options.keywords_header = Some(KeywordHeader::XKeywords);
+    let maildir = client.maildir_load("").unwrap();
 
     let flags = keywords(&["Work", "x\r\nBcc: eve@example.org", "y\r\n\r\nbody"]);
     let contents = b"Subject: a\r\n\r\nhello".to_vec();
-    let (_, path) = client
-        .store(maildir, MaildirSubdir::Cur, flags, contents)
+    let MaildirEntryStoreOutput { path, .. } = client
+        .entry_store(&maildir, MaildirSubdir::Cur, &flags, contents)
         .unwrap();
 
     let stored = fs::read_to_string(path.as_str()).unwrap();

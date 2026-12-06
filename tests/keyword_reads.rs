@@ -1,17 +1,18 @@
 //! Keyword resolution on read.
 //!
-//! Covers the client read paths (`read_entry`, `read_entries`,
-//! `read_entries_par`, `get`) handing back an entry whose flags carry
-//! the custom keywords its mailbox spells, through the dovecot sidecar
-//! or through a header.
+//! Covers the client read paths (`entry_read`, `entry_read_many`,
+//! `entry_read_many_par`, `entry_get`) handing back an entry whose flags
+//! carry the custom keywords its mailbox spells, through the dovecot
+//! sidecar or through a header.
 
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
 use std::{collections::BTreeMap, fs};
 
 use io_maildir::{
-    client::MaildirClient,
+    client::{MaildirClient, MaildirClientStd},
     entry::MaildirFullEntry,
+    entry::store::MaildirEntryStoreOutput,
     flag::{KeywordHeader, MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
@@ -34,19 +35,19 @@ fn eml(keywords_header: Option<&str>) -> Vec<u8> {
     lines.join("\r\n").into_bytes()
 }
 
-fn client(dir: &TempDir) -> MaildirClient {
+fn client(dir: &TempDir) -> MaildirClientStd {
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
-    MaildirClient::new(root)
+    MaildirClientStd::new(root)
 }
 
-fn maildir(client: &MaildirClient, name: &str) -> Maildir {
-    client.create_maildir(name).expect("create maildir");
-    client.load_maildir(name).expect("load maildir")
+fn maildir(client: &mut MaildirClientStd, name: &str) -> Maildir {
+    client.maildir_create(name).expect("create maildir");
+    client.maildir_load(name).expect("load maildir")
 }
 
 /// Writes a `dovecot-keywords` sidecar mapping each slot to its name,
 /// in the order given.
-fn sidecar(client: &MaildirClient, maildir: &Maildir, names: &[&str]) {
+fn sidecar(client: &mut MaildirClientStd, maildir: &Maildir, names: &[&str]) {
     let table: BTreeMap<char, String> = names
         .iter()
         .enumerate()
@@ -57,19 +58,19 @@ fn sidecar(client: &MaildirClient, maildir: &Maildir, names: &[&str]) {
         .collect();
 
     client
-        .store_dovecot_keywords(maildir, &table)
+        .dovecot_store(maildir, &table)
         .expect("store dovecot keywords");
 }
 
 /// Stores `contents` under `cur/` with `flags`, returning its id.
 fn store(
-    client: &MaildirClient,
+    client: &mut MaildirClientStd,
     maildir: &Maildir,
     flags: MaildirFlags,
     contents: Vec<u8>,
 ) -> String {
-    let (id, _path) = client
-        .store(maildir.clone(), MaildirSubdir::Cur, flags, contents)
+    let MaildirEntryStoreOutput { id, .. } = client
+        .entry_store(maildir, MaildirSubdir::Cur, &flags, contents)
         .expect("store entry");
     id
 }
@@ -82,15 +83,15 @@ fn keywords(entry: &MaildirFullEntry) -> Vec<&str> {
         .collect()
 }
 
-fn read_only_entry(client: &MaildirClient, maildir: &Maildir) -> MaildirFullEntry {
+fn read_only_entry(client: &mut MaildirClientStd, maildir: &Maildir) -> MaildirFullEntry {
     let entries: Vec<_> = client
-        .list_entries(maildir.clone())
+        .entry_list(maildir)
         .expect("list entries")
         .into_iter()
         .collect();
 
     client
-        .read_entries(maildir, &entries)
+        .entry_read_many(maildir, &entries)
         .expect("read entries")
         .into_iter()
         .next()
@@ -100,25 +101,25 @@ fn read_only_entry(client: &MaildirClient, maildir: &Maildir) -> MaildirFullEntr
 #[test]
 fn keywords_stay_unread_while_both_options_are_off() {
     let dir = tempdir().unwrap();
-    let client = client(&dir);
-    let inbox = maildir(&client, "inbox");
-    sidecar(&client, &inbox, &["NonJunk"]);
+    let mut client = client(&dir);
+    let inbox = maildir(&mut client, "inbox");
+    sidecar(&mut client, &inbox, &["NonJunk"]);
 
     let flags = MaildirFlags::from_iter([MaildirFlag::Seen]);
     let path = client
-        .store(
-            inbox.clone(),
+        .entry_store(
+            &inbox,
             MaildirSubdir::Cur,
-            flags,
+            &flags,
             eml(Some("X-Keywords: Work")),
         )
         .expect("store entry")
-        .1;
+        .path;
     // NOTE: the slot letter is appended by hand, the store path writing
     // one only when it resolves keywords itself.
     fs::rename(path.as_str(), format!("{path}a")).expect("append the slot letter");
 
-    let entry = read_only_entry(&client, &inbox);
+    let entry = read_only_entry(&mut client, &inbox);
 
     assert!(keywords(&entry).is_empty());
     assert!(entry.flags().contains(&MaildirFlag::Seen));
@@ -128,13 +129,13 @@ fn keywords_stay_unread_while_both_options_are_off() {
 fn dovecot_slot_letters_resolve_on_read() {
     let dir = tempdir().unwrap();
     let mut client = client(&dir);
-    client.dovecot_keywords = true;
-    let inbox = maildir(&client, "inbox");
+    client.options.dovecot_keywords = true;
+    let inbox = maildir(&mut client, "inbox");
 
     let flags = MaildirFlags::from_iter([MaildirFlag::Seen, MaildirFlag::keyword("NonJunk")]);
-    store(&client, &inbox, flags, eml(None));
+    store(&mut client, &inbox, flags, eml(None));
 
-    let entry = read_only_entry(&client, &inbox);
+    let entry = read_only_entry(&mut client, &inbox);
 
     assert_eq!(keywords(&entry), ["NonJunk"]);
     assert!(entry.flags().contains(&MaildirFlag::Seen));
@@ -144,14 +145,14 @@ fn dovecot_slot_letters_resolve_on_read() {
 fn header_keywords_resolve_on_read() {
     let dir = tempdir().unwrap();
     let mut client = client(&dir);
-    client.keywords_header = Some(KeywordHeader::XLabel);
-    let inbox = maildir(&client, "inbox");
+    client.options.keywords_header = Some(KeywordHeader::XLabel);
+    let inbox = maildir(&mut client, "inbox");
 
     let flags =
         MaildirFlags::from_iter([MaildirFlag::keyword("work"), MaildirFlag::keyword("later")]);
-    store(&client, &inbox, flags, eml(None));
+    store(&mut client, &inbox, flags, eml(None));
 
-    let entry = read_only_entry(&client, &inbox);
+    let entry = read_only_entry(&mut client, &inbox);
 
     assert_eq!(keywords(&entry), ["later", "work"]);
 }
@@ -160,28 +161,28 @@ fn header_keywords_resolve_on_read() {
 fn every_read_path_resolves_alike() {
     let dir = tempdir().unwrap();
     let mut client = client(&dir);
-    client.dovecot_keywords = true;
-    let inbox = maildir(&client, "inbox");
+    client.options.dovecot_keywords = true;
+    let inbox = maildir(&mut client, "inbox");
 
     let flags = MaildirFlags::from_iter([MaildirFlag::keyword("NonJunk")]);
-    let id = store(&client, &inbox, flags, eml(None));
+    let id = store(&mut client, &inbox, flags, eml(None));
 
     let entries: Vec<_> = client
-        .list_entries(inbox.clone())
+        .entry_list(&inbox)
         .expect("list entries")
         .into_iter()
         .collect();
 
     let one = client
-        .read_entry(&inbox, &entries[0])
+        .entry_read(&inbox, &entries[0])
         .expect("read one entry");
     let sequential = client
-        .read_entries(&inbox, &entries)
+        .entry_read_many(&inbox, &entries)
         .expect("read entries sequentially");
     let parallel = client
-        .read_entries_par(&inbox, &entries)
+        .entry_read_many_par(&inbox, &entries)
         .expect("read entries in parallel");
-    let fetched = client.get(inbox.clone(), &id).expect("get entry");
+    let fetched = client.entry_get(&inbox, &id).expect("get entry");
 
     assert_eq!(keywords(&one), ["NonJunk"]);
     assert_eq!(sequential, parallel);
@@ -193,27 +194,33 @@ fn every_read_path_resolves_alike() {
 fn each_mailbox_reads_its_own_table() {
     let dir = tempdir().unwrap();
     let mut client = client(&dir);
-    client.dovecot_keywords = true;
-    let inbox = maildir(&client, "inbox");
-    let work = maildir(&client, "work");
+    client.options.dovecot_keywords = true;
+    let inbox = maildir(&mut client, "inbox");
+    let work = maildir(&mut client, "work");
 
     // Slot `a` names a different keyword in each mailbox, which a table
     // loaded once for the whole store would get wrong for one of them.
     store(
-        &client,
+        &mut client,
         &inbox,
         MaildirFlags::from_iter([MaildirFlag::keyword("RootKeyword")]),
         eml(None),
     );
     store(
-        &client,
+        &mut client,
         &work,
         MaildirFlags::from_iter([MaildirFlag::keyword("WorkKeyword")]),
         eml(None),
     );
 
-    assert_eq!(keywords(&read_only_entry(&client, &inbox)), ["RootKeyword"]);
-    assert_eq!(keywords(&read_only_entry(&client, &work)), ["WorkKeyword"]);
+    assert_eq!(
+        keywords(&read_only_entry(&mut client, &inbox)),
+        ["RootKeyword"]
+    );
+    assert_eq!(
+        keywords(&read_only_entry(&mut client, &work)),
+        ["WorkKeyword"]
+    );
 }
 
 #[test]
@@ -223,11 +230,11 @@ fn an_unreadable_sidecar_leaves_the_mailbox_readable() {
 
     let dir = tempdir().unwrap();
     let mut client = client(&dir);
-    client.dovecot_keywords = true;
-    let inbox = maildir(&client, "inbox");
+    client.options.dovecot_keywords = true;
+    let inbox = maildir(&mut client, "inbox");
 
     let flags = MaildirFlags::from_iter([MaildirFlag::Seen, MaildirFlag::keyword("NonJunk")]);
-    store(&client, &inbox, flags, eml(None));
+    store(&mut client, &inbox, flags, eml(None));
 
     let sidecar = inbox.path().join("dovecot-keywords");
     fs::set_permissions(sidecar.as_str(), Permissions::from_mode(0o000))
@@ -239,7 +246,7 @@ fn an_unreadable_sidecar_leaves_the_mailbox_readable() {
         return;
     }
 
-    let entry = read_only_entry(&client, &inbox);
+    let entry = read_only_entry(&mut client, &inbox);
 
     assert!(keywords(&entry).is_empty());
     assert!(entry.flags().contains(&MaildirFlag::Seen));
@@ -249,14 +256,14 @@ fn an_unreadable_sidecar_leaves_the_mailbox_readable() {
 fn a_missing_sidecar_leaves_the_mailbox_readable() {
     let dir = tempdir().unwrap();
     let mut client = client(&dir);
-    client.dovecot_keywords = true;
-    let inbox = maildir(&client, "inbox");
+    client.options.dovecot_keywords = true;
+    let inbox = maildir(&mut client, "inbox");
 
     let flags = MaildirFlags::from_iter([MaildirFlag::Seen, MaildirFlag::keyword("NonJunk")]);
-    store(&client, &inbox, flags, eml(None));
+    store(&mut client, &inbox, flags, eml(None));
     fs::remove_file(inbox.path().join("dovecot-keywords").as_str()).expect("remove the sidecar");
 
-    let entry = read_only_entry(&client, &inbox);
+    let entry = read_only_entry(&mut client, &inbox);
 
     assert!(keywords(&entry).is_empty());
     assert!(entry.flags().contains(&MaildirFlag::Seen));

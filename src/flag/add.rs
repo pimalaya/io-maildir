@@ -4,166 +4,164 @@
 //!
 //! ```rust,no_run
 //! use io_maildir::{
-//!     client::MaildirClient,
-//!     flag::{add::MaildirFlagsAdd, MaildirFlag, MaildirFlags},
+//!     client::{MaildirClient, MaildirClientStd},
+//!     flag::{MaildirFlag, MaildirFlags},
 //! };
 //!
-//! let client = MaildirClient::new("/path/to/root");
-//! let maildir = client.load_maildir("inbox").unwrap();
+//! let mut client = MaildirClientStd::new("/path/to/root");
+//! let maildir = client.maildir_load("inbox").unwrap();
 //!
 //! let flags = MaildirFlags::from_iter([MaildirFlag::Seen]);
-//! let coroutine = MaildirFlagsAdd::new(maildir, "1700000000.1.M0P1.host", flags);
-//! client.run(coroutine).unwrap();
+//! client.flags_add(&maildir, "1700000000.1.M0P1.host", &flags).unwrap();
 //! ```
-
-use core::fmt;
 
 use alloc::string::{String, ToString};
 
+use io_free::io::Io;
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    entry::locate::*,
+    coroutine::{MaildirFsError, MaildirIo, rename},
+    dovecot::{dovecot_allocate, store::MaildirDovecotStoreError},
+    entry::{
+        MaildirUnique,
+        locate::{MaildirEntryLocateError, maildir_entry_locate},
+    },
     flag::{MaildirFlags, has_foreign_info},
     maildir::{Maildir, MaildirSubdir},
-    maildir_try,
+    options::MaildirOptions,
     path::MaildirFsPath,
 };
 
-/// Failure causes during a [`MaildirFlagsAdd`] step.
+/// Failure causes of [`maildir_flags_add`].
 #[derive(Clone, Debug, Error)]
 pub enum MaildirFlagsAddError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Maildir flags add failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MaildirReply>),
-    /// The inner locate step failed.
+    /// The slots of the keywords could not be allocated.
+    #[error(transparent)]
+    Dovecot(#[from] MaildirDovecotStoreError),
+    /// The entry could not be located.
     #[error(transparent)]
     Locate(#[from] MaildirEntryLocateError),
     /// The entry carries an info section other than `2,<flags>`, such
     /// as an experimental `:1,` one, which a flag write would lose.
     #[error("Maildir flags add failed: entry {0} carries a non-flag info section")]
     ForeignInfo(MaildirFsPath),
+    /// The rename failed.
+    #[error(transparent)]
+    Fs(#[from] MaildirFsError),
 }
 
-/// Adds flags to a Maildir entry.
+/// Adds `flags` to the entry `id` of `maildir`.
+///
+/// The custom keywords of `flags` are kept as `options` say: given the
+/// slot letters of the `dovecot-keywords` file of `maildir`, slots
+/// allocated (the file stored when it grows, its temporary file named
+/// after `unique`), or dropped. An add preserves every letter the entry
+/// carries.
 ///
 /// Entries in `/cur` are renamed with the merged flag set. A `/new`
 /// entry moves to `/cur` when its flags change to a nonempty set, and
 /// stays in `/new` with its plain logical ID when its flags are cleared.
 /// An unchanged entry and an entry in `/tmp` are left untouched.
-#[derive(Debug)]
-pub struct MaildirFlagsAdd {
-    maildir: Maildir,
-    id: String,
-    flags: MaildirFlags,
-    state: State,
-}
+pub async fn maildir_flags_add<V: MaildirIo>(
+    io: Io<V>,
+    maildir: &Maildir,
+    id: &str,
+    flags: &MaildirFlags,
+    options: &MaildirOptions,
+    unique: &MaildirUnique,
+) -> Result<(), MaildirFlagsAddError> {
+    let mut flags = flags.clone();
+    let keywords = flags.drain_keywords();
 
-impl MaildirFlagsAdd {
-    /// Builds a coroutine adding flags to a Maildir entry.
-    pub fn new(maildir: Maildir, id: impl ToString, flags: MaildirFlags) -> Self {
-        let id = id.to_string();
-        Self {
-            state: State::Locate(MaildirEntryLocate::new(maildir.clone(), &id)),
-            maildir,
-            id,
-            flags,
-        }
+    if options.dovecot_keywords && !keywords.is_empty() {
+        let letters = dovecot_allocate(io, maildir, &keywords, unique).await?;
+        flags.extend_letters(letters);
     }
+
+    let merge = |entry: &MaildirFlags| {
+        let mut merged = entry.clone();
+        merged.extend(flags);
+        merged
+    };
+
+    flags_rename(io, maildir, id, merge, MaildirFlagsAddError::ForeignInfo).await?;
+    debug!("added flags");
+    Ok(())
 }
 
-impl MaildirCoroutine for MaildirFlagsAdd {
-    type Yield = MaildirYield;
-    type Return = Result<(), MaildirFlagsAddError>;
+/// Renames the entry `id` of `maildir` after the flags `rewrite` gives
+/// from the ones it carries, as a flag write does.
+///
+/// An entry carrying an info section other than `2,<flags>` is refused
+/// with `foreign`. An entry in `/tmp` is left untouched, as is a `/new`
+/// one whose flags do not change; a `/new` entry whose flags change
+/// moves to `/cur`, unless they are cleared, where it stays under its
+/// plain id. The id comes from the located name, never from `id`, so a
+/// complete name never doubles the suffix.
+pub(crate) async fn flags_rename<V, E>(
+    io: Io<V>,
+    maildir: &Maildir,
+    id: &str,
+    rewrite: impl FnOnce(&MaildirFlags) -> MaildirFlags,
+    foreign: fn(MaildirFsPath) -> E,
+) -> Result<(), E>
+where
+    V: MaildirIo,
+    E: From<MaildirEntryLocateError> + From<MaildirFsError>,
+{
+    let out = maildir_entry_locate(io, maildir, id).await?;
 
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Locate(c), arg) => {
-                let out = maildir_try!(c, arg);
-
-                let separator = self.maildir.separator;
-                let name = out.path.file_name();
-                if name.is_some_and(|name| has_foreign_info(name, separator)) {
-                    let err = MaildirFlagsAddError::ForeignInfo(out.path);
-                    return MaildirCoroutineState::Complete(Err(err));
-                }
-
-                match out.subdir.clone() {
-                    MaildirSubdir::Tmp => {
-                        debug!("added flags");
-                        MaildirCoroutineState::Complete(Ok(()))
-                    }
-                    MaildirSubdir::Cur | MaildirSubdir::New => {
-                        let original_flags = out.flags;
-                        let mut flags = original_flags.clone();
-                        flags.extend(self.flags.clone());
-                        if out.subdir == MaildirSubdir::New && flags == original_flags {
-                            debug!("added flags");
-                            return MaildirCoroutineState::Complete(Ok(()));
-                        }
-                        let entry = self.maildir.entry(out.path.clone());
-                        let id = entry.id().unwrap_or(&self.id).to_string();
-                        let new_path = if out.subdir == MaildirSubdir::New && flags.is_empty() {
-                            self.maildir.new().join(&id)
-                        } else {
-                            cur_path_with_flags(&self.maildir, &id, &flags)
-                        };
-                        let pairs = vec![(out.path, new_path)];
-                        self.state = State::Rename;
-                        MaildirCoroutineState::Yielded(MaildirYield::WantsRename(pairs))
-                    }
-                }
-            }
-            (State::Rename, Some(MaildirReply::Rename)) => {
-                debug!("added flags");
-                MaildirCoroutineState::Complete(Ok(()))
-            }
-            (_, arg) => {
-                let err = MaildirFlagsAddError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
-            }
-        }
+    let separator = maildir.separator;
+    let name = out.path.file_name();
+    if name.is_some_and(|name| has_foreign_info(name, separator)) {
+        return Err(foreign(out.path));
     }
-}
 
-#[derive(Debug)]
-enum State {
-    Locate(MaildirEntryLocate),
-    Rename,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Locate(_) => f.write_str("locate message"),
-            Self::Rename => f.write_str("rename entry"),
-        }
+    if out.subdir == MaildirSubdir::Tmp {
+        return Ok(());
     }
-}
 
-fn cur_path_with_flags(maildir: &Maildir, id: &str, flags: &MaildirFlags) -> MaildirFsPath {
-    let mut name = String::from(id);
-    name.push(maildir.separator);
-    name.push_str("2,");
-    name.push_str(&flags.to_string());
-    maildir.cur().join(&name)
+    let flags = rewrite(&out.flags);
+    let new = out.subdir == MaildirSubdir::New;
+
+    if new && flags == out.flags {
+        return Ok(());
+    }
+
+    let entry = maildir.entry(out.path.clone());
+    let id = String::from(entry.id().unwrap_or(id));
+
+    let path = if new && flags.is_empty() {
+        maildir.new().join(&id)
+    } else {
+        let mut name = id;
+        name.push(separator);
+        name.push_str("2,");
+        name.push_str(&flags.to_string());
+        maildir.cur().join(&name)
+    };
+
+    rename(io, &out.path, &path).await?;
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use alloc::{
-        collections::{BTreeMap, BTreeSet},
-        vec::Vec,
+pub(crate) mod tests {
+    use alloc::vec::Vec;
+
+    use io_free::fs::{Fs, FsKind};
+
+    use crate::{
+        coroutine::script::*,
+        flag::{MaildirFlag, add::*},
     };
 
-    use crate::flag::{MaildirFlag, add::*};
+    pub(crate) const IO: Io<Fs> = Io::new();
+    pub(crate) const FILE: FsKind = FsKind::File;
 
-    fn maildir() -> Maildir {
+    pub(crate) fn maildir() -> Maildir {
         Maildir::from_path("root")
     }
 
@@ -171,205 +169,98 @@ mod tests {
         MaildirFlags::from_iter([MaildirFlag::Seen])
     }
 
+    /// The renames among `asks`.
+    pub(crate) fn renames(asks: &[Ask]) -> Vec<(&str, &str)> {
+        let renames = asks.iter().filter_map(|ask| match ask {
+            Ask::Rename(from, to) => Some((from.as_str(), to.as_str())),
+            _ => None,
+        });
+        renames.collect()
+    }
+
+    /// Adds `flags` to `id` in a Maildir holding `files`, telling the
+    /// outcome and the requests asked.
+    fn add(
+        id: &str,
+        flags: MaildirFlags,
+        files: &[(&str, FsKind)],
+    ) -> (Result<(), MaildirFlagsAddError>, Vec<Ask>) {
+        let maildir = maildir();
+        let options = MaildirOptions::default();
+        let unique = unique();
+        let coroutine = maildir_flags_add(IO, &maildir, id, &flags, &options, &unique);
+        let run = tree(coroutine, &[files]);
+        (run.output, run.asks)
+    }
+
     #[test]
     fn cur_subdir_renames_with_merged_flags() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", seen());
-
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        match cor.resume(Some(MaildirReply::FileExists(probes))) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_)) => {}
-            state => panic!("expected WantsDirRead, got {state:?}"),
-        }
-
-        let mut entries = BTreeMap::new();
-        let mut set = BTreeSet::new();
-        set.insert(MaildirFsPath::from("root/cur/abc:2,F"));
-        entries.insert(MaildirFsPath::from("root/cur"), set);
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::files(entries)));
-        let (from, to) = &pairs[0];
-        assert_eq!(from, &MaildirFsPath::from("root/cur/abc:2,F"));
-        assert_eq!(to, &MaildirFsPath::from("root/cur/abc:2,FS"));
-
-        expect_complete_ok(&mut cor, Some(MaildirReply::Rename));
+        let (out, asks) = add("abc", seen(), &[("root/cur/abc:2,F", FILE)]);
+        out.unwrap();
+        assert_eq!(renames(&asks), [("root/cur/abc:2,F", "root/cur/abc:2,FS")]);
     }
 
     #[test]
     fn new_subdir_renames_into_cur() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", seen());
-
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), true);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::FileExists(probes)));
-        let (from, to) = &pairs[0];
-        assert_eq!(from, &MaildirFsPath::from("root/new/abc"));
-        assert_eq!(to, &MaildirFsPath::from("root/cur/abc:2,S"));
-
-        expect_complete_ok(&mut cor, Some(MaildirReply::Rename));
+        let (out, asks) = add("abc", seen(), &[("root/new/abc", FILE)]);
+        out.unwrap();
+        assert_eq!(renames(&asks), [("root/new/abc", "root/cur/abc:2,S")]);
     }
 
     #[test]
     fn new_subdir_without_flags_returns_noop_ok() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", MaildirFlags::default());
-
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), true);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        expect_complete_ok(&mut cor, Some(MaildirReply::FileExists(probes)));
+        let (out, asks) = add("abc", MaildirFlags::default(), &[("root/new/abc", FILE)]);
+        out.unwrap();
+        assert!(renames(&asks).is_empty());
     }
 
     #[test]
     fn flagged_new_entry_adds_flags_and_moves_to_cur() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", seen());
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        match cor.resume(Some(MaildirReply::FileExists(probes))) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_)) => {}
-            state => panic!("expected WantsDirRead, got {state:?}"),
-        }
-
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root/new"),
-            BTreeSet::from([MaildirFsPath::from("root/new/abc:2,F")]),
-        );
-        entries.insert(MaildirFsPath::from("root/cur"), BTreeSet::new());
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::files(entries)));
-        assert_eq!(
-            pairs,
-            vec![("root/new/abc:2,F".into(), "root/cur/abc:2,FS".into())]
-        );
+        let (out, asks) = add("abc", seen(), &[("root/new/abc:2,F", FILE)]);
+        out.unwrap();
+        assert_eq!(renames(&asks), [("root/new/abc:2,F", "root/cur/abc:2,FS")]);
     }
 
     #[test]
     fn adding_an_existing_new_flag_leaves_the_entry_untouched() {
-        let mut cor = MaildirFlagsAdd::new(
-            maildir(),
-            "abc",
-            MaildirFlags::from_iter([MaildirFlag::Flagged]),
-        );
-        expect_wants_file_exists(&mut cor);
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        assert!(matches!(
-            cor.resume(Some(MaildirReply::FileExists(probes))),
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_))
-        ));
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root/new"),
-            BTreeSet::from([MaildirFsPath::from("root/new/abc:2,F")]),
-        );
-        entries.insert(MaildirFsPath::from("root/cur"), BTreeSet::new());
-        expect_complete_ok(&mut cor, Some(MaildirReply::files(entries)));
+        let flagged = MaildirFlags::from_iter([MaildirFlag::Flagged]);
+        let (out, asks) = add("abc", flagged, &[("root/new/abc:2,F", FILE)]);
+        out.unwrap();
+        assert!(renames(&asks).is_empty());
     }
 
     #[test]
     fn full_basename_uses_logical_id_once() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc:2,F", seen());
-        expect_wants_file_exists(&mut cor);
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc:2,F"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc:2,F"), false);
-        assert!(matches!(
-            cor.resume(Some(MaildirReply::FileExists(probes))),
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_))
-        ));
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root/new"), BTreeSet::new());
-        entries.insert(
-            MaildirFsPath::from("root/cur"),
-            BTreeSet::from([MaildirFsPath::from("root/cur/abc:2,F")]),
-        );
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::files(entries)));
-        assert_eq!(pairs[0].1, MaildirFsPath::from("root/cur/abc:2,FS"));
+        let (out, asks) = add("abc:2,F", seen(), &[("root/cur/abc:2,F", FILE)]);
+        out.unwrap();
+        assert_eq!(renames(&asks)[0].1, "root/cur/abc:2,FS");
     }
 
     #[test]
     fn tmp_subdir_returns_noop_ok() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", seen());
-
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), true);
-        expect_complete_ok(&mut cor, Some(MaildirReply::FileExists(probes)));
+        let (out, asks) = add("abc", seen(), &[("root/tmp/abc", FILE)]);
+        out.unwrap();
+        assert!(renames(&asks).is_empty());
     }
 
     #[test]
     fn an_experimental_info_section_is_refused_not_rewritten() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", seen());
-
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        match cor.resume(Some(MaildirReply::FileExists(probes))) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_)) => {}
-            state => panic!("expected WantsDirRead, got {state:?}"),
-        }
-
-        let mut entries = BTreeMap::new();
-        let set = BTreeSet::from_iter([MaildirFsPath::from("root/cur/abc:1,experimental")]);
-        entries.insert(MaildirFsPath::from("root/cur"), set);
-        let err = expect_complete_err(&mut cor, Some(MaildirReply::files(entries)));
+        let (out, asks) = add("abc", seen(), &[("root/cur/abc:1,experimental", FILE)]);
+        let err = out.unwrap_err();
         assert!(matches!(err, MaildirFlagsAddError::ForeignInfo(_)), "{err}");
+        assert!(renames(&asks).is_empty());
     }
 
     #[test]
-    fn unexpected_reply_returns_error() {
-        let mut cor = MaildirFlagsAdd::new(maildir(), "abc", MaildirFlags::default());
-        expect_wants_file_exists(&mut cor);
-
-        let err = expect_complete_err(&mut cor, Some(MaildirReply::DirCreate));
-        assert!(matches!(err, MaildirFlagsAddError::Locate(_)));
-    }
-
-    fn expect_wants_file_exists(cor: &mut MaildirFlagsAdd) {
-        match cor.resume(None) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsFileExists(_)) => {}
-            state => panic!("expected WantsFileExists, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_rename(
-        cor: &mut MaildirFlagsAdd,
-        arg: Option<MaildirReply>,
-    ) -> Vec<(MaildirFsPath, MaildirFsPath)> {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsRename(pairs)) => pairs,
-            state => panic!("expected WantsRename, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut MaildirFlagsAdd, arg: Option<MaildirReply>) {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut MaildirFlagsAdd,
-        arg: Option<MaildirReply>,
-    ) -> MaildirFlagsAddError {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+    fn a_keyword_without_dovecot_keywords_is_dropped() {
+        let mut flags = seen();
+        flags.extend_keywords(["Work"]);
+        let (out, asks) = add("abc", flags, &[("root/cur/abc:2,", FILE)]);
+        out.unwrap();
+        assert_eq!(renames(&asks), [("root/cur/abc:2,", "root/cur/abc:2,S")]);
+        let id = asks
+            .iter()
+            .find(|ask| format!("{ask:?}").contains("dovecot"));
+        assert!(id.is_none(), "{asks:?}");
     }
 }

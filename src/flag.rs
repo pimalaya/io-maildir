@@ -59,6 +59,14 @@ pub(crate) fn has_foreign_info(file_name: &str, separator: char) -> bool {
     }
 }
 
+/// Returns `true` when `entry` carries a dovecot keyword letter, a
+/// lowercase one in its `2,` info section.
+pub(crate) fn has_keyword_letters(entry: &MaildirEntry) -> bool {
+    let name = entry.path().file_name();
+    name.and_then(|name| info_letters(name, entry.separator))
+        .is_some_and(|letters| letters.chars().any(|c| c.is_ascii_lowercase()))
+}
+
 /// Returns `true` when `keyword` reads back as written from a
 /// `dovecot-keywords` file or a keyword header: not empty, not padded
 /// with whitespace, no control character.
@@ -169,10 +177,10 @@ impl MaildirFlags {
         for c in letters.chars() {
             if let Some(flag) = MaildirFlag::from_char(c) {
                 flags.insert(flag);
-            } else if c.is_ascii_lowercase() {
-                if let Some(name) = table.get(&c) {
-                    flags.insert(MaildirFlag::Keyword(name.clone()));
-                }
+            } else if c.is_ascii_lowercase()
+                && let Some(name) = table.get(&c)
+            {
+                flags.insert(MaildirFlag::Keyword(name.clone()));
             }
         }
         MaildirFlags {

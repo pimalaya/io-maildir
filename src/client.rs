@@ -1,68 +1,46 @@
-//! Standard blocking Maildir client driving any coroutine against [`std::fs`].
+//! # Maildir client surfaces
+//!
+//! Two traits and one implementation of them. [`MaildirClient`] and
+//! [`MaildirClientAsync`] carry the operation surface: implement `run`,
+//! which pumps a coroutine against your filesystem, plus the store and
+//! the unique-name inputs, and inherit every operation. `MaildirClientStd`
+//! (`std` feature) is the opinionated blocking implementation, answering
+//! every request with pimalaya-stream's `FsHost`.
+//!
+//! The traits need no `std`: an application answering the filesystem
+//! its own way (an Android storage bridge, an in-memory test double)
+//! builds them with the `client` feature alone.
+
+use core::{error::Error, future::Future};
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
-    string::{String, ToString},
+    string::String,
     vec::Vec,
 };
 
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-    process,
-    sync::atomic::{AtomicU32, Ordering},
-    thread,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-use gethostname::gethostname;
-use log::{debug, trace, warn};
+use io_free::{fs::Fs, io::Io};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    dovecot::{
-        load::*,
-        store::*,
-        utils::{allocate_keyword_slot, keyword_slot},
-    },
+    coroutine::MaildirFsError,
+    dovecot::{load::*, store::*},
     entry::{
-        MaildirEntry, MaildirFullEntry,
-        copy::*,
-        get::*,
-        headers::{inject_header, strip_headers},
-        list::*,
-        locate::*,
-        locate_many::*,
-        r#move::*,
-        store::*,
+        MaildirEntry, MaildirFullEntry, MaildirUnique, copy::*, delete::*, get::*, list::*,
+        locate::*, locate_many::*, r#move::*, read::*, store::*,
     },
-    flag::{
-        KeywordHeader, MaildirFlags, add::*, info_letters, is_valid_keyword, remove::*, set::*,
-    },
-    maildir::{
-        CUR, Maildir, MaildirSubdir, NEW, SEPARATOR, TMP, create::*, delete::*, list::*, rename::*,
-    },
-    path::{MaildirFsPath, MaildirPath},
+    flag::{MaildirFlags, add::*, remove::*, set::*},
+    maildir::{Maildir, MaildirSubdir, create::*, delete::*, list::*, load::*, rename::*},
+    options::MaildirOptions,
+    path::MaildirPath,
     store::MaildirStore,
 };
 
-/// The count of [`MaildirYield::WantsCounter`] requests answered by this
-/// process, every client included, so no two get the same number.
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Errors returned by the [`MaildirClient`] helpers.
+/// Errors returned by the [`MaildirClient`] and [`MaildirClientAsync`]
+/// operations.
 #[derive(Debug, Error)]
 pub enum MaildirClientError {
-    /// The resolved path exists but is not a directory.
-    #[error("path {0} is not a directory")]
-    NotDir(MaildirFsPath),
-    /// One of the cur/new/tmp subdirectories is missing.
-    #[error("missing {0}/ subdirectory at Maildir {1}")]
-    MissingSubdir(&'static str, MaildirFsPath),
-    /// The name resolves outside the store or onto a subdirectory.
-    #[error("Maildir load failed: `{0}` names neither the store root nor a folder below it")]
-    NotAFolder(MaildirPath),
     /// The dovecot-keywords load coroutine failed.
     #[error(transparent)]
     MaildirDovecotLoad(#[from] MaildirDovecotLoadError),
@@ -87,88 +65,371 @@ pub enum MaildirClientError {
     /// The Maildir-list coroutine failed.
     #[error(transparent)]
     MaildirList(#[from] MaildirListError),
+    /// The Maildir-load coroutine failed.
+    #[error(transparent)]
+    MaildirLoad(#[from] MaildirLoadError),
     /// The Maildir-rename coroutine failed.
     #[error(transparent)]
     MaildirRename(#[from] MaildirRenameError),
     /// The entry-copy coroutine failed.
     #[error(transparent)]
     EntryCopy(#[from] MaildirEntryCopyError),
+    /// The entry-delete coroutine failed.
+    #[error(transparent)]
+    EntryDelete(#[from] MaildirEntryDeleteError),
     /// The entry-get coroutine failed.
     #[error(transparent)]
     EntryGet(#[from] MaildirEntryGetError),
+    /// The entry-list coroutine failed.
+    #[error(transparent)]
+    EntryList(#[from] MaildirEntryListError),
     /// The entry-locate coroutine failed.
     #[error(transparent)]
     EntryLocate(#[from] MaildirEntryLocateError),
     /// The entry-locate-many coroutine failed.
     #[error(transparent)]
     EntryLocateMany(#[from] MaildirEntryLocateManyError),
-    /// The entry-list coroutine failed.
-    #[error(transparent)]
-    EntryList(#[from] MaildirEntryListError),
     /// The entry-move coroutine failed.
     #[error(transparent)]
     EntryMove(#[from] MaildirEntryMoveError),
+    /// An entry-read coroutine failed.
+    #[error(transparent)]
+    EntryRead(#[from] MaildirEntryReadError),
     /// The entry-store coroutine failed.
     #[error(transparent)]
     EntryStore(#[from] MaildirEntryStoreError),
-    /// A filesystem operation failed.
+    /// A coroutine of the caller's own failed on a filesystem request.
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Fs(#[from] MaildirFsError),
+    /// The implementation's own means of answering requests failed.
+    #[error(transparent)]
+    Transport(Box<dyn Error + Send + Sync>),
 }
 
-/// The entries [`MaildirClient::read_readable_entries`] read, and the
-/// ones it could not.
-#[derive(Debug)]
-pub struct MaildirEntriesRead {
-    /// The entries read, bodies loaded.
-    pub entries: BTreeSet<MaildirFullEntry>,
-    /// The entries that could not be read, in the order given.
-    pub unreadable: Vec<MaildirUnreadableEntry>,
+/// The options of a client keeping none: no keyword, no header
+/// stripped.
+static NO_OPTIONS: MaildirOptions = MaildirOptions {
+    dovecot_keywords: false,
+    keywords_header: None,
+    strip_headers: Vec::new(),
+};
+
+/// Emits the [`MaildirClient`] and [`MaildirClientAsync`] operation
+/// surfaces from a single list of delegations.
+///
+/// Both traits carry the same one-line bodies, differing only in whether
+/// they hand back a value or a future. Writing them twice is how two
+/// implementations of one thing drift apart, so the list is written once
+/// and expanded twice.
+///
+/// The invocation opens with `|store, options|`, the names its coroutine
+/// expressions give the store and the options: each generated body binds
+/// them to clones of `self.store()` and `self.options()` first, hygiene
+/// keeping the expressions from naming `self` themselves. An operation
+/// that may write a file of its own is marked `[unique]` after its output
+/// type, which binds that name to `self.unique()` too.
+macro_rules! maildir_client_methods {
+    (
+        |$store:ident, $options:ident|
+        $(
+            $(#[$meta:meta])*
+            fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty $([$unique:ident])? {
+                $coroutine:expr
+            }
+        )*
+    ) => {
+        /// Blocking Maildir operation surface: implement [`run`],
+        /// [`store`] and [`unique`], and inherit every operation.
+        ///
+        /// `MaildirClientStd` (`std` feature) implements it over
+        /// pimalaya-stream's `FsHost`; a caller whose filesystem is its
+        /// own (a JNI storage bridge, an in-memory test double)
+        /// implements the same three methods and gets the rest.
+        ///
+        /// The operations are coroutines over io-free's [`Fs`]
+        /// vocabulary, with the store [`store`] gives, the options
+        /// [`options`] gives (none by default) and, for an operation
+        /// that may write a file of its own, the inputs [`unique`] draws.
+        ///
+        /// [`run`] takes any future, as io-free pumps them: a coroutine of
+        /// another vocabulary, or a future that is no coroutine at all,
+        /// compiles and panics at its first resume. The operations below
+        /// run over [`Fs`] only.
+        ///
+        /// The trait is not dyn-compatible, because [`run`] is generic.
+        ///
+        /// [`run`]: Self::run
+        /// [`store`]: Self::store
+        /// [`options`]: Self::options
+        /// [`unique`]: Self::unique
+        pub trait MaildirClient {
+            /// Runs a coroutine to completion, answering its filesystem
+            /// requests.
+            fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MaildirClientError>
+            where
+                F: Future<Output = Result<T, E>>,
+                MaildirClientError: From<E>;
+
+            /// The store the operations resolve mailbox names under.
+            fn store(&self) -> &MaildirStore;
+
+            /// Where the operations keep custom keywords, and which
+            /// headers a read strips: nowhere and none by default.
+            fn options(&self) -> &MaildirOptions {
+                &NO_OPTIONS
+            }
+
+            /// Draws the inputs of the next unique name: the wall clock,
+            /// the process id, a number given to no other delivery of the
+            /// process, the host name.
+            ///
+            /// Each call must give fresh inputs: an operation given the
+            /// inputs of an earlier one names its entry alike, and fails
+            /// rather than replace it.
+            fn unique(&mut self) -> MaildirUnique;
+
+            $(
+                $(#[$meta])*
+                fn $name(&mut self, $($arg: $ty),*) -> Result<$out, MaildirClientError> {
+                    #[allow(unused_variables)]
+                    let $store = self.store().clone();
+                    #[allow(unused_variables)]
+                    let $options = self.options().clone();
+                    $(let $unique = self.unique();)?
+                    self.run($coroutine)
+                }
+            )*
+        }
+
+        /// Async Maildir operation surface: implement [`run`], [`store`]
+        /// and [`unique`], and inherit every operation.
+        ///
+        /// The twin of [`MaildirClient`] for a caller whose filesystem
+        /// answers asynchronously; the same coroutines run, only `run`
+        /// awaits instead of blocking. [`run`] takes any future, and
+        /// panics at its first resume on one of another vocabulary.
+        ///
+        /// The `Send` bounds keep every operation spawnable: a plain
+        /// `async fn` in a trait cannot promise that the future it returns
+        /// is `Send`, so the return types are spelled out as
+        /// `impl Future<..> + Send`, with `Send` as a supertrait so
+        /// `&mut Self` carries through. [`MaildirClient`] carries no such
+        /// bound: a blocking call returns a value, and requiring `Send`
+        /// there would exclude a client built on a thread-affine handle.
+        ///
+        /// [`run`]: Self::run
+        /// [`store`]: Self::store
+        /// [`unique`]: Self::unique
+        pub trait MaildirClientAsync: Send {
+            /// Runs a coroutine to completion, answering its filesystem
+            /// requests.
+            fn run<F, T, E>(
+                &mut self,
+                coroutine: F,
+            ) -> impl Future<Output = Result<T, MaildirClientError>> + Send
+            where
+                F: Future<Output = Result<T, E>> + Send,
+                T: Send,
+                E: Send,
+                MaildirClientError: From<E>;
+
+            /// The store the operations resolve mailbox names under.
+            fn store(&self) -> &MaildirStore;
+
+            /// Where the operations keep custom keywords, and which
+            /// headers a read strips: nowhere and none by default.
+            fn options(&self) -> &MaildirOptions {
+                &NO_OPTIONS
+            }
+
+            /// Draws the inputs of the next unique name: the wall clock,
+            /// the process id, a number given to no other delivery of the
+            /// process, the host name.
+            ///
+            /// Each call must give fresh inputs: an operation given the
+            /// inputs of an earlier one names its entry alike, and fails
+            /// rather than replace it.
+            fn unique(&mut self) -> MaildirUnique;
+
+            $(
+                $(#[$meta])*
+                fn $name(
+                    &mut self,
+                    $($arg: $ty),*
+                ) -> impl Future<Output = Result<$out, MaildirClientError>> + Send {
+                    #[allow(unused_variables)]
+                    let $store = self.store().clone();
+                    #[allow(unused_variables)]
+                    let $options = self.options().clone();
+                    $(let $unique = self.unique();)?
+                    async move { self.run($coroutine).await }
+                }
+            )*
+        }
+    };
 }
 
-/// An entry [`MaildirClient::read_readable_entries`] could not read.
-#[derive(Debug)]
-pub struct MaildirUnreadableEntry {
-    /// The entry as given.
-    pub entry: MaildirEntry,
-    /// The failure, naming the entry's path.
-    pub error: MaildirClientError,
+/// The vocabulary token every client operation runs with.
+pub const IO: Io<Fs> = Io::new();
+
+maildir_client_methods! {
+    |store, options|
+
+    /// Loads the `dovecot-keywords` slot table of `maildir`.
+    fn dovecot_load(maildir: &Maildir) -> BTreeMap<char, String> {
+        maildir_dovecot_load(IO, maildir)
+    }
+
+    /// Stores `table` as the `dovecot-keywords` slot table of `maildir`.
+    fn dovecot_store(maildir: &Maildir, table: &BTreeMap<char, String>) -> () [unique] {
+        maildir_dovecot_store(IO, maildir, table, &unique)
+    }
+
+    /// Creates the Maildir named `name` in the store, with its cur, new
+    /// and tmp subdirectories.
+    fn maildir_create(name: &str) -> () {
+        maildir_create(IO, &store, &MaildirPath::from(name))
+    }
+
+    /// Deletes the Maildir named `name` in the store, with all it holds.
+    fn maildir_delete(name: &str) -> () {
+        maildir_delete(IO, &store, &MaildirPath::from(name))
+    }
+
+    /// Lists every Maildir of the store, and the folders that could not
+    /// be read.
+    fn maildir_list() -> MaildirListing {
+        maildir_list(IO, &store)
+    }
+
+    /// Opens the existing Maildir named `name` in the store.
+    fn maildir_load(name: &str) -> Maildir {
+        maildir_load(IO, &store, &MaildirPath::from(name))
+    }
+
+    /// Renames the Maildir named `from` in the store to `to`.
+    fn maildir_rename(from: &str, to: &str) -> () {
+        maildir_rename(IO, &store, &MaildirPath::from(from), &MaildirPath::from(to))
+    }
+
+    /// Adds `flags` to the entry `id` of `maildir`, keywords kept as the
+    /// options say.
+    fn flags_add(maildir: &Maildir, id: &str, flags: &MaildirFlags) -> () [unique] {
+        maildir_flags_add(IO, maildir, id, flags, &options, &unique)
+    }
+
+    /// Removes `flags` from the entry `id` of `maildir`, keywords looked
+    /// up as the options say.
+    fn flags_remove(maildir: &Maildir, id: &str, flags: &MaildirFlags) -> () {
+        maildir_flags_remove(IO, maildir, id, flags, &options)
+    }
+
+    /// Replaces the flags of the entry `id` of `maildir` by `flags`,
+    /// keywords kept as the options say.
+    fn flags_set(maildir: &Maildir, id: &str, flags: &MaildirFlags) -> () [unique] {
+        maildir_flags_set(IO, maildir, id, flags, &options, &unique)
+    }
+
+    /// Locates the entry `id` of `maildir`.
+    fn entry_locate(maildir: &Maildir, id: &str) -> MaildirEntryLocateOutput {
+        maildir_entry_locate(IO, maildir, id)
+    }
+
+    /// Locates the entries `ids` of `maildir` from one read of each
+    /// subdirectory, the ids naming no entry left out.
+    fn entry_locate_many(
+        maildir: &Maildir,
+        ids: &[&str],
+    ) -> BTreeMap<String, MaildirEntryLocateOutput> {
+        maildir_entry_locate_many(IO, maildir, ids)
+    }
+
+    /// Reads the entry `id` of `maildir`, keywords resolved as the
+    /// options say.
+    fn entry_get(maildir: &Maildir, id: &str) -> MaildirFullEntry {
+        maildir_entry_get(IO, maildir, id, &options)
+    }
+
+    /// Removes the file of the entry `id` of `maildir`.
+    fn entry_delete(maildir: &Maildir, id: &str) -> () {
+        maildir_entry_delete(IO, maildir, id)
+    }
+
+    /// Lists the entries of `maildir`, bodies not read.
+    fn entry_list(maildir: &Maildir) -> BTreeSet<MaildirEntry> {
+        maildir_entry_list(IO, maildir)
+    }
+
+    /// Reads `entry`, listed from `maildir`, headers stripped and
+    /// keywords resolved as the options say.
+    fn entry_read(maildir: &Maildir, entry: &MaildirEntry) -> MaildirFullEntry {
+        maildir_entry_read(IO, maildir, entry, &options)
+    }
+
+    /// Reads `entries`, listed from `maildir`; the first that cannot be
+    /// read fails them all.
+    fn entry_read_many(
+        maildir: &Maildir,
+        entries: &[MaildirEntry],
+    ) -> BTreeSet<MaildirFullEntry> {
+        maildir_entry_read_many(IO, maildir, entries, &options)
+    }
+
+    /// Reads `entries`, listed from `maildir`, returning the ones that
+    /// cannot be read beside the others.
+    fn entry_read_readable(
+        maildir: &Maildir,
+        entries: &[MaildirEntry],
+    ) -> MaildirEntriesRead {
+        maildir_entry_read_readable(IO, maildir, entries, &options)
+    }
+
+    /// Stores `contents` as a new entry of `maildir` under `subdir`,
+    /// keywords kept as the options say.
+    fn entry_store(
+        maildir: &Maildir,
+        subdir: MaildirSubdir,
+        flags: &MaildirFlags,
+        contents: Vec<u8>,
+    ) -> MaildirEntryStoreOutput [unique] {
+        maildir_entry_store(IO, maildir, subdir, flags, contents, &options, &unique)
+    }
+
+    /// Copies the entry `id` of `source` into `target`, returning the id
+    /// the copy got; `None` target_subdir keeps the source subdir.
+    fn entry_copy(
+        id: &str,
+        source: &Maildir,
+        target: &Maildir,
+        target_subdir: Option<MaildirSubdir>,
+    ) -> String [unique] {
+        maildir_entry_copy(IO, id, source, target, target_subdir, &options, &unique)
+    }
+
+    /// Moves the entry `id` of `source` into `target`, returning the id
+    /// the moved entry got; `None` target_subdir keeps the source subdir.
+    fn entry_move(
+        id: &str,
+        source: &Maildir,
+        target: &Maildir,
+        target_subdir: Option<MaildirSubdir>,
+    ) -> String [unique] {
+        maildir_entry_move(IO, id, source, target, target_subdir, &options, &unique)
+    }
 }
 
-/// The Maildirs [`MaildirClient::list_maildirs`] found, and the folders
-/// it could not read.
+/// Std-blocking Maildir client: a [`MaildirStore`] and its options,
+/// every request answered with pimalaya-stream's [`FsHost`].
+///
+/// [`FsHost`]: pimalaya_stream::fs::FsHost
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[derive(Debug)]
-pub struct MaildirListing {
-    /// The Maildirs found.
-    pub maildirs: BTreeSet<Maildir>,
-    /// The folders, folder entries and links that could not be read, in
-    /// walk order.
-    pub unreadable: Vec<MaildirUnreadableFolder>,
-}
-
-/// A folder, folder entry or link [`MaildirClient::list_maildirs`]
-/// could not read.
-#[derive(Debug)]
-pub struct MaildirUnreadableFolder {
-    /// The folder, or the link, that could not be read.
-    pub path: MaildirFsPath,
-    /// The failure, naming the path.
-    pub error: io::Error,
-}
-
-/// Std-blocking Maildir client. Wraps a [`MaildirStore`] (filesystem
-/// root + layout) and drives any [`MaildirCoroutine`] against
-/// [`std::fs`].
-#[derive(Debug)]
-pub struct MaildirClient {
-    /// Filesystem root + layout (fs / Maildir++).
+pub struct MaildirClientStd {
+    /// Filesystem root, layout (fs / Maildir++) and info separator.
     pub store: MaildirStore,
-    /// Resolve and persist custom keywords via the `dovecot-keywords` sidecar.
-    pub dovecot_keywords: bool,
-    /// Header used to ferry custom keywords inline with the body.
-    pub keywords_header: Option<KeywordHeader>,
-    /// Header names to strip from message bytes on read.
-    pub strip_headers: Vec<String>,
+    /// Where custom keywords live, and which headers a read strips.
+    pub options: MaildirOptions,
     /// Acknowledge the sync requests without flushing anything.
     ///
     /// Off by default: a delivery reported done is on stable storage, at
@@ -176,999 +437,213 @@ pub struct MaildirClient {
     /// of the page cache, and a power cut may lose or truncate the
     /// entries delivered shortly before it.
     pub skip_sync: bool,
+    host: pimalaya_stream::fs::FsHost,
 }
 
-impl MaildirClient {
+#[cfg(feature = "std")]
+impl MaildirClientStd {
     /// Builds a client rooted at `root` in fs layout without filesystem
     /// checks. Flip `client.store.maildirpp = true` for Maildir++.
     ///
     /// The info separator of the store is the colon, and `;` on Windows,
     /// whose filesystems reserve the colon.
-    pub fn new(root: impl Into<MaildirFsPath>) -> Self {
+    pub fn new(root: impl Into<crate::path::MaildirFsPath>) -> Self {
+        let separator = if cfg!(windows) {
+            ';'
+        } else {
+            crate::maildir::SEPARATOR
+        };
+
         Self {
             store: MaildirStore {
                 root: root.into(),
                 maildirpp: false,
-                separator: if cfg!(windows) { ';' } else { SEPARATOR },
+                separator,
             },
-            dovecot_keywords: false,
-            keywords_header: None,
-            strip_headers: Vec::new(),
+            options: MaildirOptions::default(),
             skip_sync: false,
+            host: Default::default(),
         }
     }
 
-    /// Drives any standard-shape coroutine to completion against [`std::fs`].
-    pub fn run<C, T, E>(&self, mut coroutine: C) -> Result<T, MaildirClientError>
-    where
-        C: MaildirCoroutine<Yield = MaildirYield, Return = Result<T, E>>,
-        MaildirClientError: From<E>,
-    {
-        let mut arg: Option<MaildirReply> = None;
-
-        loop {
-            match coroutine.resume(arg.take()) {
-                MaildirCoroutineState::Complete(Ok(out)) => return Ok(out),
-                MaildirCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                MaildirCoroutineState::Yielded(wants) => arg = Some(self.reply(wants)?),
-            }
-        }
-    }
-
-    /// Performs the I/O one coroutine step asks for against [`std::fs`].
-    ///
-    /// A failing filesystem call names the path it failed on, the bare
-    /// [`io::Error`] naming none.
-    fn reply(&self, wants: MaildirYield) -> Result<MaildirReply, MaildirClientError> {
-        let reply = match wants {
-            MaildirYield::WantsFileExists(paths) => {
-                let mut out = BTreeMap::new();
-                for path in paths {
-                    let exists = fs::metadata(path.as_str())
-                        .map(|m| m.is_file())
-                        .unwrap_or(false);
-                    trace!("file_exists {path}: {exists}");
-                    out.insert(path, exists);
-                }
-                MaildirReply::FileExists(out)
-            }
-            MaildirYield::WantsDirExists(paths) => {
-                let mut out = BTreeMap::new();
-                for path in paths {
-                    let exists = fs::metadata(path.as_str())
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                    trace!("dir_exists {path}: {exists}");
-                    out.insert(path, exists);
-                }
-                MaildirReply::DirExists(out)
-            }
-            MaildirYield::WantsDirRead(paths) => {
-                let mut entries = BTreeMap::new();
-                for path in paths {
-                    trace!("read_dir {path}");
-                    let mut names = BTreeMap::new();
-                    match fs::read_dir(path.as_str()) {
-                        Ok(iter) => {
-                            for entry in iter {
-                                let entry = entry.map_err(at(&path))?;
-                                let kind = file_kind(&entry);
-                                names.insert(MaildirFsPath::from(entry.path()), kind);
-                            }
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(at(&path)(err)),
-                    }
-                    entries.insert(path, names);
-                }
-                MaildirReply::DirRead(entries)
-            }
-            MaildirYield::WantsFileRead(paths) => {
-                let mut contents = BTreeMap::new();
-                for path in paths {
-                    trace!("read_file {path}");
-                    let bytes = fs::read(path.as_str()).map_err(at(&path))?;
-                    contents.insert(path, bytes);
-                }
-                MaildirReply::FileRead(contents)
-            }
-            MaildirYield::WantsFileCreate(files) => {
-                for (path, contents) in files {
-                    trace!("write {path} ({} bytes)", contents.len());
-                    if let Some(parent) = Path::new(path.as_str()).parent() {
-                        fs::create_dir_all(parent).map_err(at(&path))?;
-                    }
-                    fs::write(path.as_str(), &contents).map_err(at(&path))?;
-                }
-                MaildirReply::FileCreate
-            }
-            MaildirYield::WantsDirCreate(paths) => {
-                for path in paths {
-                    trace!("create_dir_all {path}");
-                    fs::create_dir_all(path.as_str()).map_err(at(&path))?;
-                }
-                MaildirReply::DirCreate
-            }
-            MaildirYield::WantsDirRemove(paths) => {
-                for path in paths {
-                    trace!("remove_dir_all {path}");
-                    fs::remove_dir_all(path.as_str()).map_err(at(&path))?;
-                }
-                MaildirReply::DirRemove
-            }
-            MaildirYield::WantsRename(pairs) => {
-                for (from, to) in pairs {
-                    trace!("rename {from} to {to}");
-                    fs::rename(from.as_str(), to.as_str()).map_err(at(&from))?;
-                }
-                MaildirReply::Rename
-            }
-            MaildirYield::WantsCopy(pairs) => {
-                for (from, to) in pairs {
-                    trace!("copy {from} to {to}");
-                    fs::copy(from.as_str(), to.as_str()).map_err(at(&from))?;
-                }
-                MaildirReply::Copy
-            }
-            MaildirYield::WantsFileSync(_) if self.skip_sync => MaildirReply::FileSync,
-            MaildirYield::WantsFileSync(paths) => {
-                for path in paths {
-                    trace!("sync file {path}");
-                    sync_file(&path).map_err(at(&path))?;
-                }
-                MaildirReply::FileSync
-            }
-            MaildirYield::WantsDirSync(_) if self.skip_sync => MaildirReply::DirSync,
-            MaildirYield::WantsDirSync(paths) => {
-                for path in paths {
-                    trace!("sync dir {path}");
-                    sync_dir(&path).map_err(at(&path))?;
-                }
-                MaildirReply::DirSync
-            }
-            MaildirYield::WantsTime => {
-                let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                MaildirReply::Time {
-                    secs: ts.as_secs(),
-                    nanos: ts.subsec_nanos(),
-                }
-            }
-            MaildirYield::WantsPid => MaildirReply::Pid(process::id()),
-            MaildirYield::WantsCounter => {
-                MaildirReply::Counter(COUNTER.fetch_add(1, Ordering::Relaxed))
-            }
-            MaildirYield::WantsHostname => {
-                let hostname = gethostname().into_string().unwrap_or_default();
-                MaildirReply::Hostname(hostname)
-            }
-        };
-
-        Ok(reply)
-    }
-
-    /// Runs [`MaildirDovecotLoad`] for `maildir`.
-    pub fn load_dovecot_keywords(
-        &self,
-        maildir: &Maildir,
-    ) -> Result<BTreeMap<char, String>, MaildirClientError> {
-        self.run(MaildirDovecotLoad::new(maildir))
-    }
-
-    /// Runs [`MaildirDovecotStore`] for `maildir` with the given table.
-    pub fn store_dovecot_keywords(
-        &self,
-        maildir: &Maildir,
-        table: &BTreeMap<char, String>,
-    ) -> Result<(), MaildirClientError> {
-        self.run(MaildirDovecotStore::new(maildir, table))
-    }
-
-    /// Opens an existing Maildir named `name`, resolving the logical path
-    /// through the store and validating its cur/new/tmp subdirs.
-    ///
-    /// A name [`MaildirStore::names_maildir`] rejects is refused.
-    pub fn load_maildir(
-        &self,
-        name: impl Into<MaildirPath>,
-    ) -> Result<Maildir, MaildirClientError> {
-        let name = name.into();
-
-        if !self.store.names_maildir(&name) {
-            return Err(MaildirClientError::NotAFolder(name));
-        }
-
-        let root = self.store.resolve(&name);
-
-        if !Path::new(root.as_str()).is_dir() {
-            return Err(MaildirClientError::NotDir(root));
-        }
-
-        for sub in [CUR, NEW, TMP] {
-            let path = root.join(sub);
-
-            // NOTE: a folder that cannot be searched fails every stat
-            // below it, which reads as a missing subdirectory unless the
-            // error goes out as it is.
-            match fs::metadata(path.as_str()) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(MaildirClientError::MissingSubdir(sub, root)),
-                Err(err) if is_missing(&err) => {
-                    return Err(MaildirClientError::MissingSubdir(sub, root));
-                }
-                Err(err) => return Err(at(&path)(err)),
-            }
-        }
-
-        let mut maildir = Maildir::from_path(root);
-        maildir.separator = self.store.separator;
-
-        Ok(maildir)
-    }
-}
-
-/// Maildir lifecycle helpers: create, delete, list and rename whole
-/// Maildirs by logical mailbox name.
-impl MaildirClient {
-    /// Runs [`MaildirCreate`] for the logical mailbox `name`.
-    pub fn create_maildir(&self, name: impl Into<MaildirPath>) -> Result<(), MaildirClientError> {
-        self.run(MaildirCreate::new(&self.store, name.into()))
-    }
-
-    /// Runs [`MaildirDelete`] for the logical mailbox `name`.
-    pub fn delete_maildir(&self, name: impl Into<MaildirPath>) -> Result<(), MaildirClientError> {
-        self.run(MaildirDelete::new(&self.store, name.into()))
-    }
-
-    /// Runs [`MaildirList`] under the store root; honours the store's
-    /// layout flag.
-    ///
-    /// A folder that cannot be read is returned in
-    /// [`MaildirListing::unreadable`], so one unreadable folder does not
-    /// hide the store. A symlink to a folder the walk already reached is
-    /// skipped with a warning, which keeps a link back to an ancestor from
-    /// listing the same folders again and again.
-    pub fn list_maildirs(&self) -> Result<MaildirListing, MaildirClientError> {
-        let mut coroutine = MaildirList::new(&self.store);
-        let mut reached = BTreeSet::new();
-        let mut unreadable = Vec::new();
-        let mut arg = None;
-
-        loop {
-            match coroutine.resume(arg.take()) {
-                MaildirCoroutineState::Complete(Ok(maildirs)) => {
-                    return Ok(MaildirListing {
-                        maildirs,
-                        unreadable,
-                    });
-                }
-                MaildirCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(paths)) => {
-                    let mut entries = BTreeMap::new();
-                    for path in paths {
-                        let names = read_folder(&path, &mut reached, &mut unreadable);
-                        entries.insert(path, names);
-                    }
-                    arg = Some(MaildirReply::DirRead(entries));
-                }
-                MaildirCoroutineState::Yielded(wants) => arg = Some(self.reply(wants)?),
-            }
-        }
-    }
-
-    /// Runs [`MaildirRename`] from `from` to `to`, both logical mailbox
-    /// names resolved through the store.
-    pub fn rename_maildir(
-        &self,
-        from: impl Into<MaildirPath>,
-        to: impl Into<MaildirPath>,
-    ) -> Result<(), MaildirClientError> {
-        self.run(MaildirRename::new(&self.store, from.into(), to.into()))
-    }
-}
-
-/// Flag helpers: add, remove and set flags on an entry, resolving
-/// custom keywords through the configured strategy.
-impl MaildirClient {
-    /// Runs [`MaildirFlagsAdd`] for `id` in `maildir`; resolves keywords
-    /// through [`Self::dovecot_keywords`] if set.
-    pub fn add_flags(
-        &self,
-        maildir: Maildir,
-        id: impl ToString,
-        mut flags: MaildirFlags,
-    ) -> Result<(), MaildirClientError> {
-        self.allocate_keywords(&maildir, &mut flags)?;
-        self.run(MaildirFlagsAdd::new(maildir, id, flags))
-    }
-
-    /// Runs [`MaildirFlagsRemove`] for `id` in `maildir`; resolves keywords
-    /// through [`Self::dovecot_keywords`] if set.
-    ///
-    /// A keyword the sidecar does not name is left alone rather than
-    /// allocated a slot, nothing carrying it to begin with.
-    pub fn remove_flags(
-        &self,
-        maildir: Maildir,
-        id: impl ToString,
-        mut flags: MaildirFlags,
-    ) -> Result<(), MaildirClientError> {
-        self.lookup_keywords(&maildir, &mut flags)?;
-        self.run(MaildirFlagsRemove::new(maildir, id, flags))
-    }
-
-    /// Runs [`MaildirFlagsSet`] for `id` in `maildir`; resolves keywords
-    /// through [`Self::dovecot_keywords`] if set.
-    ///
-    /// Replaces the whole set: unlike [`Self::add_flags`] and
-    /// [`Self::remove_flags`], keywords missing from `flags` are dropped.
-    pub fn set_flags(
-        &self,
-        maildir: Maildir,
-        id: impl ToString,
-        mut flags: MaildirFlags,
-    ) -> Result<(), MaildirClientError> {
-        self.allocate_keywords(&maildir, &mut flags)?;
-        self.run(MaildirFlagsSet::new(maildir, id, flags))
-    }
-}
-
-/// Entry helpers: locate, read, list, store, copy and move entries.
-impl MaildirClient {
-    /// Runs [`MaildirEntryLocate`] for `id` in `maildir`.
-    pub fn locate(
-        &self,
-        maildir: Maildir,
-        id: impl ToString,
-    ) -> Result<(MaildirFsPath, MaildirSubdir, MaildirFlags), MaildirClientError> {
-        let MaildirEntryLocateOutput {
-            path,
-            subdir,
-            flags,
-        } = self.run(MaildirEntryLocate::new(maildir, id))?;
-        Ok((path, subdir, flags))
-    }
-
-    /// Runs [`MaildirEntryLocateMany`] for `ids` in `maildir`: one read
-    /// of the Maildir whatever their number, the ids naming no entry
-    /// left out.
-    pub fn locate_many(
-        &self,
-        maildir: Maildir,
-        ids: impl IntoIterator<Item = impl ToString>,
-    ) -> Result<BTreeMap<String, MaildirEntryLocateOutput>, MaildirClientError> {
-        self.run(MaildirEntryLocateMany::new(maildir, ids))
-    }
-
-    /// Runs [`MaildirEntryGet`] for `id` in `maildir`; resolves the
-    /// entry's keywords through [`Self::dovecot_keywords`] and
-    /// [`Self::keywords_header`].
-    pub fn get(
-        &self,
-        maildir: Maildir,
-        id: impl ToString,
-    ) -> Result<MaildirFullEntry, MaildirClientError> {
-        let table = self.keyword_table(&maildir);
-        let mut entry = self.run(MaildirEntryGet::new(maildir, id))?;
-        self.resolve_entry_keywords(&mut entry, &table);
-        Ok(entry)
-    }
-
-    /// Locates entry `id` in `maildir` and permanently removes its file.
-    ///
-    /// Unlike [`Self::remove_flags`] (which only rewrites the flag
-    /// suffix), this unlinks the message from disk. A missing entry
-    /// surfaces as a locate error.
-    pub fn delete_entry(
-        &self,
-        maildir: Maildir,
-        id: impl ToString,
-    ) -> Result<(), MaildirClientError> {
-        let (path, _subdir, _flags) = self.locate(maildir, id)?;
-        trace!("remove entry file at {path}");
-        fs::remove_file(path.as_str()).map_err(at(&path))?;
-        Ok(())
-    }
-
-    /// Runs [`MaildirEntryList`] on `maildir`; bodies not loaded (pair with
-    /// [`Self::read_entry`] / [`Self::read_entries`] /
-    /// [`Self::read_entries_par`]).
-    pub fn list_entries(
-        &self,
-        maildir: Maildir,
-    ) -> Result<BTreeSet<MaildirEntry>, MaildirClientError> {
-        self.run(MaildirEntryList::new(maildir))
-    }
-
-    /// Reads `entry`'s file as a [`MaildirFullEntry`]; applies
-    /// [`Self::strip_headers`] when set, and resolves the entry's
-    /// keywords through [`Self::dovecot_keywords`] and
-    /// [`Self::keywords_header`].
-    ///
-    /// `maildir` is the Maildir `entry` was listed from, holding the
-    /// `dovecot-keywords` sidecar the slot letters are named by.
-    pub fn read_entry(
-        &self,
-        maildir: &Maildir,
-        entry: &MaildirEntry,
-    ) -> Result<MaildirFullEntry, MaildirClientError> {
-        self.read_entry_with(entry, &self.keyword_table(maildir))
-    }
-
-    /// Reads every entry sequentially into an unordered set, loading
-    /// the dovecot table once for the whole batch.
-    pub fn read_entries(
-        &self,
+    /// Reads `entries`, listed from `maildir`, as
+    /// [`MaildirClient::entry_read_many`] does, spread over
+    /// [`std::thread::available_parallelism`] threads, each answering
+    /// its reads with a host of its own.
+    pub fn entry_read_many_par(
+        &mut self,
         maildir: &Maildir,
         entries: &[MaildirEntry],
     ) -> Result<BTreeSet<MaildirFullEntry>, MaildirClientError> {
-        let table = self.keyword_table(maildir);
-
-        entries
-            .iter()
-            .map(|entry| self.read_entry_with(entry, &table))
-            .collect()
-    }
-
-    /// Like [`Self::read_entries`], returning an entry that cannot be
-    /// read in [`MaildirEntriesRead::unreadable`] rather than failing the
-    /// whole batch.
-    ///
-    /// Fits a listing, where one unreadable file should not hide the
-    /// rest of the Maildir.
-    pub fn read_readable_entries(
-        &self,
-        maildir: &Maildir,
-        entries: &[MaildirEntry],
-    ) -> MaildirEntriesRead {
-        let table = self.keyword_table(maildir);
-        let mut read = MaildirEntriesRead {
-            entries: BTreeSet::new(),
-            unreadable: Vec::new(),
-        };
-
-        for entry in entries {
-            match self.read_entry_with(entry, &table) {
-                Ok(full) => {
-                    read.entries.insert(full);
-                }
-                Err(error) => {
-                    debug!("skip entry: {error}");
-                    let entry = entry.clone();
-                    read.unreadable
-                        .push(MaildirUnreadableEntry { entry, error });
-                }
-            }
-        }
-
-        read
-    }
-
-    /// Parallel variant of [`Self::read_entries`] using
-    /// [`thread::available_parallelism`].
-    pub fn read_entries_par(
-        &self,
-        maildir: &Maildir,
-        entries: &[MaildirEntry],
-    ) -> Result<BTreeSet<MaildirFullEntry>, MaildirClientError> {
-        let table = self.keyword_table(maildir);
+        use std::thread;
 
         if entries.len() <= 1 {
-            return entries
-                .iter()
-                .map(|entry| self.read_entry_with(entry, &table))
-                .collect();
+            return self.entry_read_many(maildir, entries);
         }
 
-        let n_threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8)
-            .min(entries.len());
+        let dovecot = self.options.dovecot_keywords;
+        let table = self.run(crate::dovecot::dovecot_table(IO, maildir, dovecot))?;
 
-        let chunk_size = entries.len().div_ceil(n_threads);
+        let threads = thread::available_parallelism().map_or(8, |n| n.get());
+        let threads = threads.min(entries.len());
+        let chunk_size = entries.len().div_ceil(threads);
+        let (options, skip_sync) = (&self.options, self.skip_sync);
+        let table = &table;
 
-        thread::scope(
-            |s| -> Result<BTreeSet<MaildirFullEntry>, MaildirClientError> {
-                let mut handles = Vec::with_capacity(n_threads);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
 
-                for chunk in entries.chunks(chunk_size) {
-                    let this = self;
-                    let table = &table;
-                    handles.push(s.spawn(
-                        move || -> Result<Vec<MaildirFullEntry>, MaildirClientError> {
-                            chunk
-                                .iter()
-                                .map(|entry| this.read_entry_with(entry, table))
-                                .collect()
-                        },
-                    ));
-                }
+            for chunk in entries.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut host = pimalaya_stream::fs::FsHost::new();
+                    let mut read = Vec::with_capacity(chunk.len());
 
-                let mut out = BTreeSet::new();
-
-                for handle in handles {
-                    for msg in handle.join().expect("maildir worker thread panicked")? {
-                        out.insert(msg);
+                    for entry in chunk {
+                        let coroutine = crate::entry::read::entry_read(IO, entry, table, options);
+                        let full = pump(&mut host, skip_sync, coroutine);
+                        read.push(full.map_err(MaildirEntryReadError::from)?);
                     }
-                }
 
-                Ok(out)
-            },
-        )
-    }
-
-    /// Runs [`MaildirEntryStore`] under `subdir` of `maildir`; honours
-    /// [`Self::keywords_header`] and [`Self::dovecot_keywords`] for keyword
-    /// serialisation.
-    pub fn store(
-        &self,
-        maildir: Maildir,
-        subdir: MaildirSubdir,
-        mut flags: MaildirFlags,
-        mut contents: Vec<u8>,
-    ) -> Result<(String, MaildirFsPath), MaildirClientError> {
-        let keywords = flags.drain_keywords();
-
-        if let Some(header) = self.keywords_header {
-            let separator = header.separator();
-            // NOTE: such a keyword would split into several corrupted
-            // ones, or into header lines, so dropping beats corrupting.
-            let safe: Vec<&String> = keywords
-                .iter()
-                .filter(|k| {
-                    if is_valid_keyword(k) && !k.contains(separator) {
-                        true
-                    } else {
-                        log::warn!(
-                            "keyword {k:?} would not read back from the {} header, dropping it",
-                            header.header_name()
-                        );
-                        false
-                    }
-                })
-                .collect();
-
-            if !safe.is_empty() {
-                let sep = match separator {
-                    ' ' => " ",
-                    _ => ", ",
-                };
-                let value = safe
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(sep);
-                contents = inject_header(&contents, header.header_name(), &value);
+                    Ok::<_, MaildirEntryReadError>(read)
+                }));
             }
-        }
 
-        if self.dovecot_keywords && !keywords.is_empty() {
-            let mut table = self.load_dovecot_keywords(&maildir)?;
-            let original_len = table.len();
-            for keyword in &keywords {
-                match allocate_keyword_slot(&mut table, keyword) {
-                    Some(letter) => {
-                        flags.extend_letters([letter]);
-                    }
-                    None => {
-                        log::warn!(
-                            "no dovecot-keywords slot for keyword {keyword:?} at {}, dropping it",
-                            maildir.path()
-                        );
-                    }
-                }
+            let mut out = BTreeSet::new();
+
+            for handle in handles {
+                out.extend(handle.join().expect("maildir worker thread panicked")?);
             }
-            if table.len() != original_len {
-                self.store_dovecot_keywords(&maildir, &table)?;
-            }
-        }
 
-        let MaildirEntryStoreOutput { id, path } =
-            self.run(MaildirEntryStore::new(maildir, subdir, flags, contents))?;
-
-        Ok((id, path))
-    }
-
-    /// Runs [`MaildirEntryCopy`] from `source` to `target`, returning
-    /// the id the copy got.
-    ///
-    /// With [`Self::dovecot_keywords`] set, the copy's keyword letters
-    /// are renamed through the target's own `dovecot-keywords` file, see
-    /// [`Self::remap_keywords`].
-    pub fn copy(
-        &self,
-        id: impl ToString,
-        source: Maildir,
-        target: Maildir,
-        target_subdir: Option<MaildirSubdir>,
-    ) -> Result<String, MaildirClientError> {
-        let id = id.to_string();
-        let keywords = self.entry_keywords(&source, &target, target_subdir.as_ref(), &id)?;
-        let coroutine = MaildirEntryCopy::new(id, source, target.clone(), target_subdir);
-        let id = self.run(coroutine)?;
-        self.remap_keywords(&target, &id, keywords)?;
-        Ok(id)
-    }
-
-    /// Runs [`MaildirEntryMove`] from `source` to `target`, returning
-    /// the id the moved entry got.
-    ///
-    /// Keyword letters are renamed as [`Self::copy`] renames them.
-    pub fn r#move(
-        &self,
-        id: impl ToString,
-        source: Maildir,
-        target: Maildir,
-        target_subdir: Option<MaildirSubdir>,
-    ) -> Result<String, MaildirClientError> {
-        let id = id.to_string();
-        let keywords = self.entry_keywords(&source, &target, target_subdir.as_ref(), &id)?;
-        let coroutine = MaildirEntryMove::new(id, source, target.clone(), target_subdir);
-        let id = self.run(coroutine)?;
-        self.remap_keywords(&target, &id, keywords)?;
-        Ok(id)
-    }
-
-    /// The keywords the dovecot letters of entry `id` in `source` stand
-    /// for, `None` when nothing needs renaming: [`Self::dovecot_keywords`]
-    /// unset, `source` and `target` one Maildir, no letter on the entry,
-    /// or a delivery outside `cur/`, which carries none.
-    ///
-    /// Their slots are allocated in `target` on the way, so a keyword
-    /// file that cannot be rewritten fails the delivery before it lands.
-    /// The source's file failing to load fails it too: read as empty, it
-    /// would name none of the letters and the entry would land without
-    /// its keywords.
-    fn entry_keywords(
-        &self,
-        source: &Maildir,
-        target: &Maildir,
-        target_subdir: Option<&MaildirSubdir>,
-        id: &str,
-    ) -> Result<Option<Vec<String>>, MaildirClientError> {
-        if !self.dovecot_keywords || source.path() == target.path() {
-            return Ok(None);
-        }
-
-        let (path, subdir, _) = self.locate(source.clone(), id)?;
-        let entry = source.entry(path);
-        let lands_in_cur = *target_subdir.unwrap_or(&subdir) == MaildirSubdir::Cur;
-        if !lands_in_cur || !has_keyword_letters(&entry) {
-            return Ok(None);
-        }
-
-        let table = self.load_dovecot_keywords(source)?;
-        let mut flags = MaildirFlags::with_dovecot(&entry, &table);
-        let keywords = flags.drain_keywords();
-
-        flags.extend_keywords(keywords.iter().cloned());
-        self.allocate_keywords(target, &mut flags)?;
-
-        Ok(Some(keywords))
-    }
-
-    /// Rewrites the keyword letters of entry `id` in `target` so they
-    /// name `keywords` in the target's `dovecot-keywords` file,
-    /// allocating slots there as a store does.
-    ///
-    /// A letter is an index into its own Maildir's table, so a letter
-    /// carried verbatim would name another keyword, or none, in the
-    /// target. A letter the source table did not name is dropped.
-    fn remap_keywords(
-        &self,
-        target: &Maildir,
-        id: &str,
-        keywords: Option<Vec<String>>,
-    ) -> Result<(), MaildirClientError> {
-        let Some(keywords) = keywords else {
-            return Ok(());
-        };
-
-        let (path, _, _) = self.locate(target.clone(), id)?;
-        let entry = target.entry(path);
-        if !has_keyword_letters(&entry) {
-            return Ok(());
-        }
-
-        let mut flags: MaildirFlags = entry.flags().iter().cloned().collect();
-        flags.extend_keywords(keywords);
-        self.set_flags(target.clone(), id, flags)
-    }
-
-    /// Reads `entry`'s file, applying [`Self::strip_headers`] when set,
-    /// and resolves its keywords against an already-loaded `table`.
-    fn read_entry_with(
-        &self,
-        entry: &MaildirEntry,
-        table: &BTreeMap<char, String>,
-    ) -> Result<MaildirFullEntry, MaildirClientError> {
-        let path = entry.path();
-        trace!("read entry at {path}");
-
-        let contents = fs::read(path.as_str()).map_err(at(path))?;
-        let contents = if self.strip_headers.is_empty() {
-            contents
-        } else {
-            let names: Vec<&str> = self.strip_headers.iter().map(String::as_str).collect();
-            strip_headers(&contents, &names)
-        };
-
-        let mut entry = MaildirFullEntry::from((entry.clone(), contents));
-        self.resolve_entry_keywords(&mut entry, table);
-
-        Ok(entry)
-    }
-
-    /// Replaces `entry`'s filename flags with the same set resolved
-    /// through `table` and [`Self::keywords_header`].
-    fn resolve_entry_keywords(&self, entry: &mut MaildirFullEntry, table: &BTreeMap<char, String>) {
-        entry.flags =
-            MaildirFlags::with_keywords(&entry.entry, &entry.contents, table, self.keywords_header);
-    }
-
-    /// Dovecot slot table of `maildir`, empty when
-    /// [`Self::dovecot_keywords`] is unset or the sidecar cannot be
-    /// read.
-    ///
-    /// Unlike the store path, which fails rather than allocate slots
-    /// against a table it could not load, a read degrades to unresolved
-    /// keywords: a sidecar is optional, and a mailbox stays readable
-    /// whatever state its own is in.
-    fn keyword_table(&self, maildir: &Maildir) -> BTreeMap<char, String> {
-        if !self.dovecot_keywords {
-            return BTreeMap::new();
-        }
-
-        self.load_dovecot_keywords(maildir).unwrap_or_else(|err| {
-            warn!(
-                "could not load dovecot keywords at {}: {err}",
-                maildir.path()
-            );
-            BTreeMap::new()
+            Ok(out)
         })
     }
+}
 
-    /// Drains every keyword out of `flags`, replacing each with the
-    /// dovecot slot letter the sidecar already names it by when
-    /// [`Self::dovecot_keywords`] is set; drops it otherwise.
-    ///
-    /// Allocates nothing, unlike [`Self::allocate_keywords`]: a keyword
-    /// the table does not name is on no message of this Maildir either,
-    /// so a remove naming it has nothing to remove, and minting a slot
-    /// would grow the sidecar towards its twenty-six letter ceiling one
-    /// spurious remove at a time.
-    fn lookup_keywords(
-        &self,
-        maildir: &Maildir,
-        flags: &mut MaildirFlags,
-    ) -> Result<(), MaildirClientError> {
-        let keywords = flags.drain_keywords();
-        if !self.dovecot_keywords || keywords.is_empty() {
-            return Ok(());
-        }
-
-        let table = self.load_dovecot_keywords(maildir)?;
-        let letters = keywords
-            .iter()
-            .filter_map(|keyword| keyword_slot(&table, keyword));
-
-        flags.extend_letters(letters);
-
-        Ok(())
+#[cfg(feature = "std")]
+impl MaildirClient for MaildirClientStd {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MaildirClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        MaildirClientError: From<E>,
+    {
+        Ok(pump(&mut self.host, self.skip_sync, coroutine)?)
     }
 
-    /// Drains every keyword out of `flags`, allocating dovecot slots when
-    /// [`Self::dovecot_keywords`] is set; drops them otherwise.
-    fn allocate_keywords(
-        &self,
-        maildir: &Maildir,
-        flags: &mut MaildirFlags,
-    ) -> Result<(), MaildirClientError> {
-        let keywords = flags.drain_keywords();
-        if !self.dovecot_keywords || keywords.is_empty() {
-            return Ok(());
-        }
+    fn store(&self) -> &MaildirStore {
+        &self.store
+    }
 
-        let mut table = self.load_dovecot_keywords(maildir)?;
-        let original_len = table.len();
+    fn options(&self) -> &MaildirOptions {
+        &self.options
+    }
 
-        for keyword in &keywords {
-            match allocate_keyword_slot(&mut table, keyword) {
-                Some(letter) => {
-                    flags.extend_letters([letter]);
-                }
-                None => {
-                    log::warn!(
-                        "no dovecot-keywords slot for keyword {keyword:?} at {}, dropping it",
-                        maildir.path()
-                    );
-                }
-            }
-        }
-
-        if table.len() != original_len {
-            self.store_dovecot_keywords(maildir, &table)?;
-        }
-
-        Ok(())
+    fn unique(&mut self) -> MaildirUnique {
+        MaildirUnique::draw()
     }
 }
 
-/// Wraps an [`io::Error`] so its message names the path it failed on,
-/// its kind kept.
-fn at(path: &MaildirFsPath) -> impl FnOnce(io::Error) -> MaildirClientError + '_ {
-    move |err| named(path, err).into()
-}
+/// Runs `coroutine` to completion over [`Fs`], answering its requests
+/// with `host`, and its syncs done without flushing when `skip_sync`.
+#[cfg(feature = "std")]
+fn pump<F: Future>(
+    host: &mut pimalaya_stream::fs::FsHost,
+    skip_sync: bool,
+    coroutine: F,
+) -> F::Output {
+    use core::pin::pin;
 
-/// Rewords `err` so its message names `path`, its kind kept.
-fn named(path: &MaildirFsPath, err: io::Error) -> io::Error {
-    io::Error::new(err.kind(), format!("{path}: {err}"))
-}
-
-/// Flushes the file at `path` to stable storage.
-#[cfg(unix)]
-fn sync_file(path: &MaildirFsPath) -> io::Result<()> {
-    fs::File::open(path.as_str())?.sync_all()
-}
-
-/// Flushes the file at `path` to stable storage.
-///
-/// Flushing needs write access outside Unix, so a read-only file is
-/// left as it is.
-#[cfg(not(unix))]
-fn sync_file(path: &MaildirFsPath) -> io::Result<()> {
-    match fs::OpenOptions::new().write(true).open(path.as_str()) {
-        Ok(file) => file.sync_all(),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-/// Flushes the directory at `path` to stable storage.
-#[cfg(unix)]
-fn sync_dir(path: &MaildirFsPath) -> io::Result<()> {
-    fs::File::open(path.as_str())?.sync_all()
-}
-
-/// Does nothing: a directory cannot be flushed outside Unix.
-#[cfg(not(unix))]
-fn sync_dir(_path: &MaildirFsPath) -> io::Result<()> {
-    Ok(())
-}
-
-/// Whether `err` says the path is not there, as opposed to unreachable.
-fn is_missing(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
-}
-
-/// The kind of a directory entry, read from the directory itself where
-/// the platform gives it: only a symlink costs a stat, of its target.
-fn file_kind(entry: &fs::DirEntry) -> MaildirFileKind {
-    let file_type = match entry.file_type() {
-        Ok(file_type) => file_type,
-        Err(err) if is_missing(&err) => return MaildirFileKind::Missing,
-        Err(_) => return MaildirFileKind::Other,
+    use io_free::{
+        buffer::ReadBuffer,
+        fs::{FsOutput, FsYield},
+        pump::{Pump, PumpState},
     };
 
-    if file_type.is_file() {
-        return MaildirFileKind::File;
-    }
+    let coroutine = pin!(coroutine);
+    let mut buffer = ReadBuffer::new(1, 1);
+    let mut pump = Pump::<Fs, _, _>::new(coroutine, &mut buffer);
 
-    if file_type.is_dir() {
-        return MaildirFileKind::Dir;
-    }
-
-    if !file_type.is_symlink() {
-        return MaildirFileKind::Other;
-    }
-
-    let path = entry.path();
-    match fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => MaildirFileKind::File,
-        Ok(meta) if meta.is_dir() => MaildirFileKind::Dir,
-        Err(_) if fs::symlink_metadata(&path).is_err() => MaildirFileKind::Missing,
-        _ => MaildirFileKind::Other,
-    }
-}
-
-/// The children of the folder `path` for the listing walk, `reached`
-/// holding the canonical folders walked so far.
-///
-/// An unreadable folder, folder entry or link goes to `unreadable`, and a
-/// symlink to a folder already reached is skipped with a warning.
-fn read_folder(
-    path: &MaildirFsPath,
-    reached: &mut BTreeSet<PathBuf>,
-    unreadable: &mut Vec<MaildirUnreadableFolder>,
-) -> BTreeMap<MaildirFsPath, MaildirFileKind> {
-    trace!("read_dir {path}");
-    let mut names = BTreeMap::new();
-
-    if let Ok(canonical) = fs::canonicalize(path.as_str()) {
-        reached.insert(canonical);
-    }
-
-    let iter = match fs::read_dir(path.as_str()) {
-        Ok(iter) => iter,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return names,
-        Err(err) => {
-            debug!("skip folder {path}: {err}");
-            let error = named(path, err);
-            let path = path.clone();
-            unreadable.push(MaildirUnreadableFolder { path, error });
-            return names;
+    loop {
+        match pump.resume() {
+            PumpState::Complete(output) => break output,
+            PumpState::Yielded {
+                request: FsYield::FileSync(_),
+                answer,
+            } if skip_sync => answer.reply(FsOutput::FileSync(Ok(()))),
+            PumpState::Yielded {
+                request: FsYield::DirSync(_),
+                answer,
+            } if skip_sync => answer.reply(FsOutput::DirSync(Ok(()))),
+            PumpState::Yielded { request, answer } => host.answer(request, answer),
         }
-    };
-
-    for entry in iter {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                debug!("skip an entry of folder {path}: {err}");
-                let error = named(path, err);
-                let path = path.clone();
-                unreadable.push(MaildirUnreadableFolder { path, error });
-                continue;
-            }
-        };
-        let child = MaildirFsPath::from(entry.path());
-
-        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
-        if is_link && fs::metadata(child.as_str()).is_ok_and(|m| m.is_dir()) {
-            match fs::canonicalize(child.as_str()) {
-                Ok(target) if reached.insert(target.clone()) => {}
-                Ok(target) => {
-                    let target = target.display();
-                    warn!("skip folder {child}: it links to {target}, already listed");
-                    continue;
-                }
-                Err(err) => {
-                    debug!("skip folder {child}: {err}");
-                    let error = named(&child, err);
-                    unreadable.push(MaildirUnreadableFolder { path: child, error });
-                    continue;
-                }
-            }
-        }
-
-        names.insert(child, file_kind(&entry));
     }
-
-    names
-}
-
-/// Returns `true` when `entry` carries a dovecot keyword letter, a
-/// lowercase one in its `2,` info section.
-fn has_keyword_letters(entry: &MaildirEntry) -> bool {
-    let name = entry.path().file_name();
-    name.and_then(|name| info_letters(name, entry.separator))
-        .is_some_and(|letters| letters.chars().any(|c| c.is_ascii_lowercase()))
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeSet, vec::Vec};
+    use alloc::vec::Vec;
 
-    use std::fs;
+    use io_free::fs::FsError;
 
-    use tempfile::tempdir;
+    use crate::{
+        client::*,
+        coroutine::script::{Ask, Reply, host, unique},
+        path::MaildirFsPath,
+    };
 
-    use crate::{client::read_folder, path::MaildirFsPath};
+    /// A client of its own, answering every change done, every directory
+    /// empty and every path missing, counting the unique names it drew.
+    struct Own {
+        store: MaildirStore,
+        drawn: u32,
+        asks: Vec<Ask>,
+    }
+
+    impl MaildirClient for Own {
+        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MaildirClientError>
+        where
+            F: Future<Output = Result<T, E>>,
+            MaildirClientError: From<E>,
+        {
+            let run = host(coroutine, |ask| match ask {
+                Ask::DirRead(_) => Reply::Entries(Vec::new()),
+                Ask::Meta(_) => Reply::Fail(FsError::NotFound),
+                _ => Reply::Done,
+            });
+            self.asks.extend(run.asks);
+            Ok(run.output?)
+        }
+
+        fn store(&self) -> &MaildirStore {
+            &self.store
+        }
+
+        fn unique(&mut self) -> MaildirUnique {
+            self.drawn += 1;
+            unique()
+        }
+    }
 
     #[test]
-    fn a_folder_gone_when_read_is_no_failure() {
-        let dir = tempdir().unwrap();
-        let gone = dir.path().join("Gone");
-        fs::create_dir(&gone).unwrap();
-        fs::remove_dir(&gone).unwrap();
+    fn only_an_operation_writing_a_file_of_its_own_draws_a_unique_name() {
+        let store = MaildirStore {
+            root: MaildirFsPath::from("root"),
+            ..Default::default()
+        };
+        let mut client = Own {
+            store,
+            drawn: 0,
+            asks: Vec::new(),
+        };
 
-        let path = MaildirFsPath::from(gone);
-        let mut unreadable = Vec::new();
-        let names = read_folder(&path, &mut BTreeSet::new(), &mut unreadable);
+        client.maildir_create("inbox").unwrap();
+        assert_eq!(client.drawn, 0);
+        assert_eq!(client.asks[0], Ask::dir_create("root/inbox"));
 
-        assert!(names.is_empty());
-        assert!(unreadable.is_empty());
+        let maildir = Maildir::from_path("root/inbox");
+        let flags = MaildirFlags::default();
+        let subdir = MaildirSubdir::New;
+        let out = client.entry_store(&maildir, subdir, &flags, Vec::new());
+        assert_eq!(out.unwrap().id, "1.#4M2P3.host");
+        assert_eq!(client.drawn, 1);
     }
 }

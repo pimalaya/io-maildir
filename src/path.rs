@@ -116,7 +116,7 @@ impl From<&str> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl From<std::path::PathBuf> for MaildirFsPath {
     fn from(path: std::path::PathBuf) -> Self {
         let s = path.to_string_lossy().into_owned();
@@ -126,7 +126,7 @@ impl From<std::path::PathBuf> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl From<&std::path::Path> for MaildirFsPath {
     fn from(path: &std::path::Path) -> Self {
         let s = path.to_string_lossy().into_owned();
@@ -136,7 +136,7 @@ impl From<&std::path::Path> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl From<MaildirFsPath> for std::path::PathBuf {
     fn from(path: MaildirFsPath) -> Self {
         Self::from(path.0)
@@ -149,7 +149,7 @@ impl AsRef<str> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl AsRef<std::path::Path> for MaildirFsPath {
     fn as_ref(&self) -> &std::path::Path {
         std::path::Path::new(&self.0)

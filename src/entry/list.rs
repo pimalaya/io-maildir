@@ -3,138 +3,85 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_maildir::{client::MaildirClient, entry::list::MaildirEntryList};
+//! use io_maildir::client::{MaildirClient, MaildirClientStd};
 //!
-//! let client = MaildirClient::new("/path/to/root");
-//! let maildir = client.load_maildir("inbox").unwrap();
+//! let mut client = MaildirClientStd::new("/path/to/root");
+//! let maildir = client.maildir_load("inbox").unwrap();
 //!
-//! let coroutine = MaildirEntryList::new(maildir);
-//! let entries = client.run(coroutine).unwrap();
-//!
-//! for entry in &entries {
+//! for entry in client.entry_list(&maildir).unwrap() {
 //!     println!("{}", entry.path());
 //! }
 //! ```
 
-use core::fmt;
-
 use alloc::collections::BTreeSet;
 
+use io_free::{fs::FsKind, io::Io};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    entry::{MAX_DIR_READS, MaildirEntry},
-    maildir::Maildir,
+    coroutine::{MaildirFsError, MaildirIo},
+    entry::{
+        MAX_DIR_READS, MaildirEntry,
+        locate::{is_gone, read_subdirs},
+    },
+    maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
 };
 
-/// Failure causes during a [`MaildirEntryList`] step.
+/// Failure causes of [`maildir_entry_list`].
 #[derive(Clone, Debug, Error)]
 pub enum MaildirEntryListError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Maildir messages list failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MaildirReply>),
     /// Every read listed a name that was gone when its kind was read.
     #[error("Maildir messages list failed: {0} kept changing while it was read")]
     Unstable(MaildirFsPath),
+    /// A subdirectory could not be read.
+    #[error(transparent)]
+    Fs(#[from] MaildirFsError),
 }
 
-/// Lists every entry in a Maildir from one read of `new/` and `cur/`;
-/// bodies are not read.
+/// Lists every entry of `maildir` from one read of `new/` and one of
+/// `cur/`; bodies are not read.
 ///
-/// A name reported [`MaildirFileKind::Missing`] was renamed or removed
-/// while the driver read: the subdirectories are read again rather than
-/// the entry left out, and the listing fails if that keeps happening.
-#[derive(Debug)]
-pub struct MaildirEntryList {
-    maildir: Maildir,
-    state: State,
-}
+/// Only regular files are listed, dotfiles left out, from the kinds the
+/// reads give: no request per entry. A name reported
+/// [`FsKind::Missing`] was renamed or removed while the host read: the
+/// subdirectories are read again rather than the entry left out, and
+/// the listing fails if that keeps happening. A symbolic link to nothing
+/// is no entry, and no reason to read again.
+pub async fn maildir_entry_list<V: MaildirIo>(
+    io: Io<V>,
+    maildir: &Maildir,
+) -> Result<BTreeSet<MaildirEntry>, MaildirEntryListError> {
+    let subdirs = [MaildirSubdir::New, MaildirSubdir::Cur];
 
-impl MaildirEntryList {
-    /// Builds a coroutine listing every entry in the Maildir.
-    pub fn new(maildir: Maildir) -> Self {
-        Self {
-            maildir,
-            state: State::Start,
-        }
-    }
+    for _ in 0..MAX_DIR_READS {
+        let mut found = BTreeSet::new();
+        let mut gone = false;
 
-    /// Asks for the `reads`th read of the two subdirectories.
-    fn read(
-        &mut self,
-        reads: u8,
-    ) -> MaildirCoroutineState<MaildirYield, <Self as MaildirCoroutine>::Return> {
-        let paths = BTreeSet::from([self.maildir.new(), self.maildir.cur()]);
-        self.state = State::Read { reads };
-        MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(paths))
-    }
-}
+        for (subdir, entries) in read_subdirs(io, maildir, &subdirs).await? {
+            let dir = maildir.subdir(&subdir);
 
-impl MaildirCoroutine for MaildirEntryList {
-    type Yield = MaildirYield;
-    type Return = Result<BTreeSet<MaildirEntry>, MaildirEntryListError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Start, None) => self.read(1),
-            (State::Read { reads }, Some(MaildirReply::DirRead(entries))) => {
-                let reads = *reads;
-                let mut found = BTreeSet::new();
-                let mut gone = false;
-
-                for (path, kind) in entries.into_values().flatten() {
-                    if path.file_name().is_none_or(|name| name.starts_with('.')) {
-                        continue;
-                    }
-
-                    match kind {
-                        MaildirFileKind::File => {
-                            found.insert(self.maildir.entry(path));
-                        }
-                        MaildirFileKind::Missing => gone = true,
-                        MaildirFileKind::Dir | MaildirFileKind::Other => {}
-                    }
+            for entry in entries {
+                if entry.name.starts_with('.') {
+                    continue;
                 }
 
-                if !gone {
-                    debug!("listed {} entries", found.len());
-                    return MaildirCoroutineState::Complete(Ok(found));
+                if entry.kind == FsKind::File {
+                    found.insert(maildir.entry(dir.join(&entry.name)));
+                } else if is_gone(&entry) {
+                    gone = true;
                 }
-
-                if reads == MAX_DIR_READS {
-                    let err = MaildirEntryListError::Unstable(self.maildir.path().clone());
-                    return MaildirCoroutineState::Complete(Err(err));
-                }
-
-                self.read(reads + 1)
-            }
-            (_, arg) => {
-                let err = MaildirEntryListError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
             }
         }
-    }
-}
 
-#[derive(Debug)]
-enum State {
-    Start,
-    Read { reads: u8 },
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start => f.write_str("start"),
-            Self::Read { .. } => f.write_str("read subdirs"),
+        if !gone {
+            debug!("listed {} entries", found.len());
+            return Ok(found);
         }
     }
+
+    Err(MaildirEntryListError::Unstable(maildir.path().clone()))
 }
 
 #[cfg(test)]
@@ -144,64 +91,52 @@ mod tests {
         vec::Vec,
     };
 
-    use crate::entry::list::*;
+    use io_free::fs::{Fs, FsDirEntry};
 
-    const FILE: MaildirFileKind = MaildirFileKind::File;
-    const MISSING: MaildirFileKind = MaildirFileKind::Missing;
+    use crate::{coroutine::script::*, entry::list::*};
+
+    const IO: Io<Fs> = Io::new();
+    const FILE: FsKind = FsKind::File;
+    const MISSING: FsKind = FsKind::Missing;
 
     fn maildir() -> Maildir {
         Maildir::from_path("root")
     }
 
-    /// Lists a Maildir holding the next of `reads` at each directory
-    /// read, returning the paths listed and the requests it took.
-    fn list(
-        reads: &[&[(&str, MaildirFileKind)]],
-    ) -> (Result<Vec<String>, MaildirEntryListError>, usize) {
-        let mut cor = MaildirEntryList::new(maildir());
-        let mut requests = 0;
-        let mut arg = None;
-
-        loop {
-            let dirs = match cor.resume(arg.take()) {
-                MaildirCoroutineState::Complete(out) => {
-                    let paths = |entries: BTreeSet<MaildirEntry>| {
-                        let entries = entries.iter();
-                        entries.map(|entry| entry.path().to_string()).collect()
-                    };
-                    return (out.map(paths), requests);
-                }
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(dirs)) => dirs,
-                state => panic!("expected WantsDirRead, got {state:?}"),
-            };
-
-            let tree = reads[requests.min(reads.len() - 1)];
-            requests += 1;
-            arg = Some(MaildirReply::read(dirs, tree));
-        }
+    /// Lists a Maildir holding the next of `reads` each time its
+    /// subdirectories are read again, returning the paths listed and the
+    /// requests it took.
+    fn list(reads: &[&[(&str, FsKind)]]) -> (Result<Vec<String>, MaildirEntryListError>, usize) {
+        let maildir = maildir();
+        let run = tree(maildir_entry_list(IO, &maildir), reads);
+        let paths = |entries: BTreeSet<MaildirEntry>| {
+            let entries = entries.iter();
+            entries.map(|entry| entry.path().to_string()).collect()
+        };
+        (run.output.map(paths), run.asks.len())
     }
 
     #[test]
     fn empty_maildir_returns_empty() {
         let (out, requests) = list(&[&[]]);
         assert!(out.unwrap().is_empty());
-        assert_eq!(requests, 1);
+        assert_eq!(requests, 2);
     }
 
     #[test]
-    fn a_listing_keeps_the_files_and_costs_one_request() {
+    fn a_listing_keeps_the_files_and_costs_one_read_of_each_subdirectory() {
         let tree = [
             ("root/new/a", FILE),
             ("root/cur/b:2,S", FILE),
             ("root/cur/.hidden", FILE),
-            ("root/cur/folder", MaildirFileKind::Dir),
-            ("root/cur/socket", MaildirFileKind::Other),
+            ("root/cur/folder", FsKind::Dir),
+            ("root/cur/socket", FsKind::Other),
             ("root/tmp/c", FILE),
         ];
 
         let (out, requests) = list(&[&tree]);
         assert_eq!(out.unwrap(), ["root/cur/b:2,S", "root/new/a"]);
-        assert_eq!(requests, 1);
+        assert_eq!(requests, 2);
     }
 
     #[test]
@@ -211,7 +146,7 @@ mod tests {
 
         let (out, requests) = list(&[&first, &second]);
         assert_eq!(out.unwrap(), ["root/cur/a:2,S", "root/cur/b:2,S"]);
-        assert_eq!(requests, 2);
+        assert_eq!(requests, 2 * 2);
     }
 
     #[test]
@@ -220,25 +155,23 @@ mod tests {
 
         let (out, requests) = list(&[&tree]);
         out.unwrap_err();
-        assert_eq!(requests, 3);
+        assert_eq!(requests, 3 * 2);
     }
 
     #[test]
-    fn unexpected_reply_returns_error() {
-        let mut cor = MaildirEntryList::new(maildir());
-        let _ = cor.resume(None);
+    fn a_dangling_link_is_skipped_without_reading_again() {
+        let maildir = maildir();
+        let link = FsDirEntry {
+            name: "a:2,S".into(),
+            kind: MISSING,
+            link: true,
+        };
+        let steps = [
+            Ask::dir_read("root/new").then(entries(&[])),
+            Ask::dir_read("root/cur").then(Reply::Entries(vec![link])),
+        ];
 
-        let err = expect_complete_err(&mut cor, Some(MaildirReply::DirCreate));
-        assert!(matches!(err, MaildirEntryListError::UnexpectedArg(_)));
-    }
-
-    fn expect_complete_err(
-        cor: &mut MaildirEntryList,
-        arg: Option<MaildirReply>,
-    ) -> MaildirEntryListError {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let found = script(maildir_entry_list(IO, &maildir), &steps).unwrap();
+        assert!(found.is_empty());
     }
 }

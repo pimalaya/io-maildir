@@ -1,9 +1,9 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::MaildirClient,
+    client::{MaildirClient, MaildirClientStd},
     flag::{MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,
 };
@@ -15,13 +15,13 @@ fn maildir_at(path: &Path) {
     }
 }
 
-fn client(root: &Path) -> MaildirClient {
-    MaildirClient::new(root.to_string_lossy().into_owned())
+fn client(root: &Path) -> MaildirClientStd {
+    MaildirClientStd::new(root.to_string_lossy().into_owned())
 }
 
-fn names(client: &MaildirClient) -> Vec<String> {
+fn names(client: &mut MaildirClientStd) -> Vec<String> {
     client
-        .list_maildirs()
+        .maildir_list()
         .unwrap()
         .maildirs
         .iter()
@@ -50,8 +50,8 @@ fn deleting_or_renaming_the_root_leaves_the_store_whole() {
         client.store.maildirpp = maildirpp;
 
         for name in ["", ".", "./", "Work/.."] {
-            assert!(client.delete_maildir(name).is_err(), "{name}");
-            assert!(client.rename_maildir(name, "Moved").is_err(), "{name}");
+            assert!(client.maildir_delete(name).is_err(), "{name}");
+            assert!(client.maildir_rename(name, "Moved").is_err(), "{name}");
         }
 
         assert!(root.join("cur/1.host:2,S").is_file());
@@ -76,12 +76,12 @@ fn a_copy_names_its_keywords_through_the_target_table() {
     fs::write(root.join("A/cur/1.host:2,FSac"), b"Subject: a\r\n\r\n").unwrap();
 
     let mut client = client(root);
-    client.dovecot_keywords = true;
-    let a = client.load_maildir("A").unwrap();
-    let b = client.load_maildir("B").unwrap();
+    client.options.dovecot_keywords = true;
+    let a = client.maildir_load("A").unwrap();
+    let b = client.maildir_load("B").unwrap();
 
-    let id = client.copy("1.host", a.clone(), b.clone(), None).unwrap();
-    let copy = client.get(b.clone(), &id).unwrap();
+    let id = client.entry_copy("1.host", &a, &b, None).unwrap();
+    let copy = client.entry_get(&b, &id).unwrap();
     let mut flags: Vec<MaildirFlag> = copy.flags().iter().cloned().collect();
     flags.sort();
     let expected = [
@@ -92,8 +92,8 @@ fn a_copy_names_its_keywords_through_the_target_table() {
     ];
     assert_eq!(flags, expected);
 
-    let id = client.r#move("1.host", a, b.clone(), None).unwrap();
-    let moved = client.get(b, &id).unwrap();
+    let id = client.entry_move("1.host", &a, &b, None).unwrap();
+    let moved = client.entry_get(&b, &id).unwrap();
     assert_eq!(moved.flags(), copy.flags());
 
     let table = fs::read_to_string(root.join("B/dovecot-keywords")).unwrap();
@@ -112,12 +112,12 @@ fn a_copy_without_dovecot_keywords_keeps_the_letters() {
     maildir_at(&root.join("B"));
     fs::write(root.join("A/cur/1.host:2,Sa"), b"Subject: a\r\n\r\n").unwrap();
 
-    let client = client(root);
-    let a = client.load_maildir("A").unwrap();
-    let b = client.load_maildir("B").unwrap();
+    let mut client = client(root);
+    let a = client.maildir_load("A").unwrap();
+    let b = client.maildir_load("B").unwrap();
 
     let id = client
-        .copy("1.host", a, b, Some(MaildirSubdir::Cur))
+        .entry_copy("1.host", &a, &b, Some(MaildirSubdir::Cur))
         .unwrap();
     assert!(root.join(format!("B/cur/{id}:2,Sa")).is_file());
 }
@@ -131,9 +131,9 @@ fn a_symlink_back_to_an_ancestor_lists_nothing_twice() {
     std::os::unix::fs::symlink(&root, root.join("Loop")).unwrap();
     std::os::unix::fs::symlink(root.join("Work"), root.join("Work/Again")).unwrap();
 
-    let client = client(&root);
-    assert_eq!(names(&client), ["Work"]);
-    assert!(client.list_maildirs().unwrap().unreadable.is_empty());
+    let mut client = client(&root);
+    assert_eq!(names(&mut client), ["Work"]);
+    assert!(client.maildir_list().unwrap().unreadable.is_empty());
 }
 
 #[cfg(unix)]
@@ -156,15 +156,14 @@ fn an_unreadable_entry_among_three_is_returned_with_its_error() {
         return;
     }
 
-    let client = client(root);
-    let a = client.load_maildir("A").unwrap();
-    let entries: Vec<_> = client
-        .list_entries(a.clone())
-        .unwrap()
-        .into_iter()
-        .collect();
-    let read = client.read_readable_entries(&a, &entries);
-    let err = client.read_entries(&a, &entries).unwrap_err().to_string();
+    let mut client = client(root);
+    let a = client.maildir_load("A").unwrap();
+    let entries: Vec<_> = client.entry_list(&a).unwrap().into_iter().collect();
+    let read = client.entry_read_readable(&a, &entries).unwrap();
+    let err = client
+        .entry_read_many(&a, &entries)
+        .unwrap_err()
+        .to_string();
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -183,7 +182,9 @@ fn an_unreadable_entry_among_three_is_returned_with_its_error() {
 #[cfg(unix)]
 #[test]
 fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
-    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+
+    use io_free::fs::FsError;
 
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -199,7 +200,7 @@ fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
         return;
     }
 
-    let listing = client(root).list_maildirs().unwrap();
+    let listing = client(root).maildir_list().unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     let maildirs: Vec<_> = listing
@@ -214,7 +215,7 @@ fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
     let unreadable = &listing.unreadable[0];
     let error = unreadable.error.to_string();
     assert!(unreadable.path.as_str().ends_with("/Locked"));
-    assert_eq!(unreadable.error.kind(), ErrorKind::PermissionDenied);
+    assert!(matches!(unreadable.error.err, FsError::PermissionDenied));
     assert!(error.contains("Locked"), "{error}");
 }
 
@@ -226,12 +227,18 @@ fn a_flag_write_keeps_an_experimental_info_section() {
     let name = "1.host:1,experimental";
     fs::write(root.join("cur").join(name), b"Subject: a\r\n\r\n").unwrap();
 
-    let client = client(root);
-    let maildir = client.load_maildir("").unwrap();
+    let mut client = client(root);
+    let maildir = client.maildir_load("").unwrap();
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
 
-    assert!(client.add_flags(maildir.clone(), "1.host", seen).is_err());
-    assert!(client.get(maildir, "1.host").unwrap().flags().is_empty());
+    assert!(client.flags_add(&maildir, "1.host", &seen).is_err());
+    assert!(
+        client
+            .entry_get(&maildir, "1.host")
+            .unwrap()
+            .flags()
+            .is_empty()
+    );
     assert!(root.join("cur").join(name).is_file());
 }
 
@@ -252,7 +259,7 @@ fn loading_an_unsearchable_folder_names_the_permission_error() {
         return;
     }
 
-    let err = client(root).load_maildir("Locked").unwrap_err().to_string();
+    let err = client(root).maildir_load("Locked").unwrap_err().to_string();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(err.contains("Locked/cur"), "{err}");
@@ -273,12 +280,12 @@ fn a_maildirpp_rename_or_delete_takes_the_children_along() {
     let mut client = client(root);
     client.store.maildirpp = true;
 
-    assert!(client.rename_maildir("Lists/rust", "Taken").is_err());
+    assert!(client.maildir_rename("Lists/rust", "Taken").is_err());
     assert!(root.join(".Lists.rust/cur").is_dir());
 
-    client.rename_maildir("Lists/rust", "Lists/go").unwrap();
+    client.maildir_rename("Lists/rust", "Lists/go").unwrap();
     assert_eq!(
-        names(&client),
+        names(&mut client),
         [
             "",
             ".Lists.go",
@@ -288,6 +295,9 @@ fn a_maildirpp_rename_or_delete_takes_the_children_along() {
         ]
     );
 
-    client.delete_maildir("Lists/go").unwrap();
-    assert_eq!(names(&client), ["", ".Lists.rustacean", ".Taken.Kaffee"]);
+    client.maildir_delete("Lists/go").unwrap();
+    assert_eq!(
+        names(&mut client),
+        ["", ".Lists.rustacean", ".Taken.Kaffee"]
+    );
 }

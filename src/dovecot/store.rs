@@ -6,272 +6,111 @@
 //! ```rust,no_run
 //! use std::collections::BTreeMap;
 //!
-//! use io_maildir::{client::MaildirClient, dovecot::store::MaildirDovecotStore};
+//! use io_maildir::client::{MaildirClient, MaildirClientStd};
 //!
-//! let client = MaildirClient::new("/path/to/root");
-//! let maildir = client.load_maildir("inbox").unwrap();
+//! let mut client = MaildirClientStd::new("/path/to/root");
+//! let maildir = client.maildir_load("inbox").unwrap();
 //!
 //! let mut table = BTreeMap::new();
 //! table.insert('a', "Important".to_string());
 //! table.insert('b', "Personal".to_string());
 //!
-//! let coroutine = MaildirDovecotStore::new(&maildir, &table);
-//! client.run(coroutine).unwrap();
+//! client.dovecot_store(&maildir, &table).unwrap();
 //! ```
 
-use core::{fmt, mem, str};
+use core::str;
 
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    string::String,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, string::String};
 
+use io_free::{fs::FsKind, io::Io};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*, dovecot::utils::rewrite_dovecot_keywords, entry::mint_id, maildir::Maildir,
+    coroutine::{
+        MaildirFsError, MaildirIo, at, dir_sync, file_sync, is_kind, rename, tmp_file_create,
+        tmp_file_write,
+    },
+    dovecot::{FILENAME, load::MaildirDovecotLoadError, utils::rewrite_dovecot_keywords},
+    entry::{MaildirUnique, mint_id},
+    maildir::Maildir,
     path::MaildirFsPath,
 };
 
-const FILENAME: &str = "dovecot-keywords";
-
-/// Failure causes during a [`MaildirDovecotStore`] step.
+/// Failure causes of [`maildir_dovecot_store`].
 #[derive(Clone, Debug, Error)]
 pub enum MaildirDovecotStoreError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Maildir dovecot store failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MaildirReply>),
     /// The file holds a line that is no keyword slot, or is not UTF-8.
     #[error("Maildir dovecot store failed: {0} does not parse and is left as it is")]
     Malformed(MaildirFsPath),
+    /// A filesystem request failed.
+    #[error(transparent)]
+    Fs(#[from] MaildirFsError),
+}
+
+impl From<MaildirDovecotLoadError> for MaildirDovecotStoreError {
+    fn from(err: MaildirDovecotLoadError) -> Self {
+        match err {
+            MaildirDovecotLoadError::Fs(err) => Self::Fs(err),
+        }
+    }
 }
 
 /// Persists the `dovecot-keywords` slot table at the root of a Maildir.
 ///
 /// The file is read first, so the slots beyond `a..z` it holds are kept,
 /// and one that does not parse is refused rather than replaced. The new
-/// content is written under `tmp/` then renamed over the file.
-#[derive(Debug)]
-pub struct MaildirDovecotStore {
-    maildir: Maildir,
-    path: MaildirFsPath,
-    table: BTreeMap<char, String>,
-    state: State,
-}
+/// content is written under `tmp/`, named after `unique`, flushed, then
+/// renamed over the file, and the Maildir is flushed.
+///
+/// The temporary file is first created empty, only when none is there,
+/// so a `unique` given to another operation still writing fails the
+/// store with
+/// [`FsError::AlreadyExists`](io_free::fs::FsError::AlreadyExists)
+/// naming it; the content is then written into it. A `tmp/` gone since
+/// the load is created again, once.
+pub async fn maildir_dovecot_store<V: MaildirIo>(
+    io: Io<V>,
+    maildir: &Maildir,
+    table: &BTreeMap<char, String>,
+    unique: &MaildirUnique,
+) -> Result<(), MaildirDovecotStoreError> {
+    let path = maildir.path().join(FILENAME);
 
-impl MaildirDovecotStore {
-    /// Builds a coroutine persisting the `dovecot-keywords` slot table
-    /// at the root of a Maildir.
-    pub fn new(maildir: &Maildir, table: &BTreeMap<char, String>) -> Self {
-        Self {
-            maildir: maildir.clone(),
-            path: maildir.path().join(FILENAME),
-            table: table.clone(),
-            state: State::Start,
-        }
-    }
+    let bytes = if is_kind(io, &path, FsKind::File).await? {
+        io.file_read(path.as_str()).await.map_err(at(&path))?
+    } else {
+        Default::default()
+    };
 
-    /// Builds the new content from the file's own, then asks for the
-    /// time, the first input of the tmp name.
-    fn rewrite(
-        &mut self,
-        bytes: &[u8],
-    ) -> MaildirCoroutineState<MaildirYield, <Self as MaildirCoroutine>::Return> {
-        let text = str::from_utf8(bytes).ok();
-        let Some(text) = text.and_then(|text| rewrite_dovecot_keywords(text, &self.table)) else {
-            let err = MaildirDovecotStoreError::Malformed(self.path.clone());
-            return MaildirCoroutineState::Complete(Err(err));
-        };
+    let text = str::from_utf8(&bytes).ok();
+    let Some(text) = text.and_then(|text| rewrite_dovecot_keywords(text, table)) else {
+        return Err(MaildirDovecotStoreError::Malformed(path));
+    };
 
-        self.state = State::ReadTime {
-            payload: text.into_bytes(),
-        };
-        MaildirCoroutineState::Yielded(MaildirYield::WantsTime)
-    }
-}
+    let tmp = maildir.tmp().join(&mint_id(unique, maildir.separator));
+    tmp_file_create(io, &maildir.tmp(), &tmp).await?;
+    tmp_file_write(io, &tmp, text.into_bytes()).await?;
+    file_sync(io, &tmp).await?;
+    rename(io, &tmp, &path).await?;
+    dir_sync(io, maildir.path()).await?;
 
-impl MaildirCoroutine for MaildirDovecotStore {
-    type Yield = MaildirYield;
-    type Return = Result<(), MaildirDovecotStoreError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Start, None) => {
-                let paths = BTreeSet::from([self.path.clone()]);
-                self.state = State::Probe;
-                MaildirCoroutineState::Yielded(MaildirYield::WantsFileExists(paths))
-            }
-            (State::Probe, Some(MaildirReply::FileExists(map))) => {
-                if !map.get(&self.path).copied().unwrap_or(false) {
-                    return self.rewrite(&[]);
-                }
-
-                let paths = BTreeSet::from([self.path.clone()]);
-                self.state = State::Read;
-                MaildirCoroutineState::Yielded(MaildirYield::WantsFileRead(paths))
-            }
-            (State::Read, Some(MaildirReply::FileRead(mut map))) => {
-                let bytes = map.remove(&self.path).unwrap_or_default();
-                self.rewrite(&bytes)
-            }
-            (State::ReadTime { payload }, Some(MaildirReply::Time { secs, nanos })) => {
-                self.state = State::ReadPid {
-                    payload: mem::take(payload),
-                    secs,
-                    nanos,
-                };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsPid)
-            }
-            (
-                State::ReadPid {
-                    payload,
-                    secs,
-                    nanos,
-                },
-                Some(MaildirReply::Pid(pid)),
-            ) => {
-                self.state = State::ReadCounter {
-                    payload: mem::take(payload),
-                    secs: *secs,
-                    nanos: *nanos,
-                    pid,
-                };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsCounter)
-            }
-            (
-                State::ReadCounter {
-                    payload,
-                    secs,
-                    nanos,
-                    pid,
-                },
-                Some(MaildirReply::Counter(counter)),
-            ) => {
-                self.state = State::ReadHostname {
-                    payload: mem::take(payload),
-                    secs: *secs,
-                    nanos: *nanos,
-                    pid: *pid,
-                    counter,
-                };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsHostname)
-            }
-            (
-                State::ReadHostname {
-                    payload,
-                    secs,
-                    nanos,
-                    pid,
-                    counter,
-                },
-                Some(MaildirReply::Hostname(hostname)),
-            ) => {
-                let separator = self.maildir.separator;
-                let id = mint_id(*secs, *nanos, *pid, *counter, &hostname, separator);
-                let tmp_path = self.maildir.tmp().join(&id);
-                let files = BTreeMap::from([(tmp_path.clone(), mem::take(payload))]);
-                self.state = State::CreateTmp { tmp_path };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsFileCreate(files))
-            }
-            (State::CreateTmp { tmp_path }, Some(MaildirReply::FileCreate)) => {
-                let tmp_path = mem::take(tmp_path);
-                let paths = BTreeSet::from([tmp_path.clone()]);
-                self.state = State::SyncTmp { tmp_path };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsFileSync(paths))
-            }
-            (State::SyncTmp { tmp_path }, Some(MaildirReply::FileSync)) => {
-                let pairs = vec![(mem::take(tmp_path), self.path.clone())];
-                self.state = State::Rename;
-                MaildirCoroutineState::Yielded(MaildirYield::WantsRename(pairs))
-            }
-            (State::Rename, Some(MaildirReply::Rename)) => {
-                let paths = BTreeSet::from([self.maildir.path().clone()]);
-                self.state = State::SyncDir;
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirSync(paths))
-            }
-            (State::SyncDir, Some(MaildirReply::DirSync)) => {
-                debug!("stored dovecot keywords");
-                MaildirCoroutineState::Complete(Ok(()))
-            }
-            (_, arg) => {
-                let err = MaildirDovecotStoreError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Start,
-    Probe,
-    Read,
-    ReadTime {
-        payload: Vec<u8>,
-    },
-    ReadPid {
-        payload: Vec<u8>,
-        secs: u64,
-        nanos: u32,
-    },
-    ReadCounter {
-        payload: Vec<u8>,
-        secs: u64,
-        nanos: u32,
-        pid: u32,
-    },
-    ReadHostname {
-        payload: Vec<u8>,
-        secs: u64,
-        nanos: u32,
-        pid: u32,
-        counter: u32,
-    },
-    CreateTmp {
-        tmp_path: MaildirFsPath,
-    },
-    SyncTmp {
-        tmp_path: MaildirFsPath,
-    },
-    Rename,
-    SyncDir,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start => f.write_str("start"),
-            Self::Probe => f.write_str("probe keywords table"),
-            Self::Read => f.write_str("read keywords table"),
-            Self::ReadTime { .. } => f.write_str("read time"),
-            Self::ReadPid { .. } => f.write_str("read pid"),
-            Self::ReadCounter { .. } => f.write_str("read counter"),
-            Self::ReadHostname { .. } => f.write_str("read hostname"),
-            Self::CreateTmp { .. } => f.write_str("create tmp keywords table"),
-            Self::SyncTmp { .. } => f.write_str("sync tmp keywords table"),
-            Self::Rename => f.write_str("rename into place"),
-            Self::SyncDir => f.write_str("sync maildir"),
-        }
-    }
+    debug!("stored dovecot keywords");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeSet;
+    use alloc::vec::Vec;
 
-    use crate::dovecot::store::*;
+    use io_free::fs::{Fs, FsError};
+
+    use crate::{coroutine::script::*, dovecot::store::*};
+
+    const IO: Io<Fs> = Io::new();
 
     fn maildir() -> Maildir {
         Maildir::from_path("root")
-    }
-
-    fn keywords_path() -> MaildirFsPath {
-        MaildirFsPath::from("root/dovecot-keywords")
     }
 
     fn table(slots: &[(char, &str)]) -> BTreeMap<char, String> {
@@ -287,62 +126,59 @@ mod tests {
         table: &BTreeMap<char, String>,
         file: Option<&[u8]>,
     ) -> Result<(Vec<&'static str>, Vec<u8>), MaildirDovecotStoreError> {
-        let mut cor = MaildirDovecotStore::new(&maildir(), table);
+        let keywords = "root/dovecot-keywords";
+        let tmp = "root/tmp/1.#4M2P3.host";
         let mut steps = Vec::new();
         let mut written = Vec::new();
-        let mut tmp = MaildirFsPath::default();
-        let mut arg = None;
 
-        loop {
-            let wants = match cor.resume(arg.take()) {
-                MaildirCoroutineState::Complete(Ok(())) => return Ok((steps, written)),
-                MaildirCoroutineState::Complete(Err(err)) => return Err(err),
-                MaildirCoroutineState::Yielded(wants) => wants,
-            };
+        let maildir = maildir();
+        let unique = unique();
+        let coroutine = maildir_dovecot_store(IO, &maildir, table, &unique);
 
-            arg = Some(match wants {
-                MaildirYield::WantsFileExists(paths) => {
-                    assert_eq!(paths, BTreeSet::from([keywords_path()]));
-                    steps.push("exists");
-                    let exists = BTreeMap::from([(keywords_path(), file.is_some())]);
-                    MaildirReply::FileExists(exists)
+        let run = host(coroutine, |ask| match ask {
+            Ask::Meta(path) => {
+                assert_eq!(path, keywords);
+                steps.push("exists");
+                match file {
+                    Some(_) => Reply::Kind(FsKind::File),
+                    None => Reply::Fail(FsError::NotFound),
                 }
-                MaildirYield::WantsFileRead(paths) => {
-                    assert_eq!(paths, BTreeSet::from([keywords_path()]));
-                    steps.push("read");
-                    let bytes = file.unwrap().to_vec();
-                    MaildirReply::FileRead(BTreeMap::from([(keywords_path(), bytes)]))
-                }
-                MaildirYield::WantsTime => MaildirReply::Time { secs: 1, nanos: 2 },
-                MaildirYield::WantsPid => MaildirReply::Pid(3),
-                MaildirYield::WantsCounter => MaildirReply::Counter(4),
-                MaildirYield::WantsHostname => MaildirReply::Hostname(String::from("host")),
-                MaildirYield::WantsFileCreate(files) => {
-                    steps.push("create");
-                    let (path, bytes) = files.into_iter().next().unwrap();
-                    assert_eq!(path, MaildirFsPath::from("root/tmp/1.#4M2P3.host"));
-                    tmp = path;
-                    written = bytes;
-                    MaildirReply::FileCreate
-                }
-                MaildirYield::WantsFileSync(paths) => {
-                    steps.push("sync file");
-                    assert_eq!(paths, BTreeSet::from([tmp.clone()]));
-                    MaildirReply::FileSync
-                }
-                MaildirYield::WantsRename(pairs) => {
-                    steps.push("rename");
-                    assert_eq!(pairs, [(tmp.clone(), keywords_path())]);
-                    MaildirReply::Rename
-                }
-                MaildirYield::WantsDirSync(paths) => {
-                    steps.push("sync dir");
-                    assert_eq!(paths, BTreeSet::from([MaildirFsPath::from("root")]));
-                    MaildirReply::DirSync
-                }
-                wants => panic!("unexpected {wants:?}"),
-            });
-        }
+            }
+            Ask::FileRead(path) => {
+                assert_eq!(path, keywords);
+                steps.push("read");
+                Reply::Bytes(file.unwrap().into())
+            }
+            Ask::FileCreate(path) => {
+                assert_eq!(path, tmp);
+                steps.push("create");
+                Reply::Done
+            }
+            Ask::FileWrite(path, bytes) => {
+                assert_eq!(path, tmp);
+                steps.push("write");
+                written = bytes.clone();
+                Reply::Done
+            }
+            Ask::FileSync(path) => {
+                assert_eq!(path, tmp);
+                steps.push("sync file");
+                Reply::Done
+            }
+            Ask::Rename(from, to) => {
+                assert_eq!((from.as_str(), to.as_str()), (tmp, keywords));
+                steps.push("rename");
+                Reply::Done
+            }
+            Ask::DirSync(path) => {
+                assert_eq!(path, "root");
+                steps.push("sync dir");
+                Reply::Done
+            }
+            ask => panic!("unexpected {ask:?}"),
+        });
+
+        run.output.map(|()| (steps, written))
     }
 
     #[test]
@@ -354,6 +190,7 @@ mod tests {
             "exists",
             "read",
             "create",
+            "write",
             "sync file",
             "rename",
             "sync dir",
@@ -368,7 +205,14 @@ mod tests {
 
         assert_eq!(
             steps,
-            ["exists", "create", "sync file", "rename", "sync dir"]
+            [
+                "exists",
+                "create",
+                "write",
+                "sync file",
+                "rename",
+                "sync dir"
+            ]
         );
         assert_eq!(written, b"0 Project\n");
     }
@@ -394,13 +238,36 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_reply_returns_error() {
-        let mut cor = MaildirDovecotStore::new(&maildir(), &BTreeMap::new());
-        let _ = cor.resume(None);
+    fn a_tmp_gone_is_created_before_the_file_is_written() {
+        let keywords = "root/dovecot-keywords";
+        let tmp = "root/tmp/1.#4M2P3.host";
+        let steps = [
+            Ask::meta(keywords).fail(FsError::NotFound),
+            Ask::file_create(tmp).fail(FsError::NotFound),
+            Ask::dir_create("root/tmp").done(),
+            Ask::file_create(tmp).done(),
+            Ask::file_write(tmp, b"0 Work\n").done(),
+            Ask::file_sync(tmp).done(),
+            Ask::rename(tmp, keywords).done(),
+            Ask::dir_sync("root").done(),
+        ];
 
-        match cor.resume(Some(MaildirReply::DirCreate)) {
-            MaildirCoroutineState::Complete(Err(MaildirDovecotStoreError::UnexpectedArg(_))) => {}
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let maildir = maildir();
+        let unique = unique();
+        let table = table(&[('a', "Work")]);
+        let coroutine = maildir_dovecot_store(IO, &maildir, &table, &unique);
+        script(coroutine, &steps).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_read_writes_nothing() {
+        let maildir = maildir();
+        let unique = unique();
+        let table = table(&[('a', "Work")]);
+        let steps = [Ask::meta("root/dovecot-keywords").fail(FsError::Interrupted)];
+
+        let coroutine = maildir_dovecot_store(IO, &maildir, &table, &unique);
+        let err = script(coroutine, &steps).unwrap_err();
+        assert!(matches!(err, MaildirDovecotStoreError::Fs(err) if err.is_interrupted()));
     }
 }

@@ -1,254 +1,277 @@
-//! # Generator-shape coroutine driver
+//! # The filesystem side of the coroutine core
 //!
-//! Mirrors the shape of `core::ops::Coroutine`: a `Yield` associated type for
-//! intermediate progress, a `Return` associated type for terminal output, and a
-//! two-variant [`MaildirCoroutineState`] (`Yielded` / `Complete`).
+//! The core itself (requests, vocabularies, driver, pump) lives in
+//! [io-free](io_free). Every coroutine of this crate is an `async fn`
+//! bounded by [`MaildirIo`], the requests of io-free's filesystem group it
+//! asks, one path per request, so it runs over any vocabulary holding
+//! them: io-free's own [`Fs`](io_free::fs::Fs) for a host answering the
+//! filesystem only, as the blocking client does, or an application's
+//! vocabulary embedding the group as `Fs(group io_free::fs_group)`.
 //!
-//! io-maildir is filesystem-flavoured: every coroutine in this crate picks
-//! [`MaildirYield`] as its `Yield`, mixing filesystem `Wants*` requests with
-//! environmental inputs (time / pid / counter / hostname) needed to mint
-//! Maildir message identifiers, so the core holds no state of its own. The
-//! terminal `Return` is always a per-coroutine `Result<Output, Error>`.
+//! Maildir asks nothing outside the filesystem: the wall clock, the
+//! process id, a counter and the host name a delivery names its entry
+//! after are given to the coroutine before it runs, as a
+//! [`MaildirUnique`](crate::entry::MaildirUnique).
 //!
-//! [`MaildirClient::run`] drives any standard-Yield coroutine to completion
-//! against the local filesystem.
-//!
-//! [`MaildirClient::run`]: crate::client::MaildirClient::run
+//! A failed request ends the coroutine with a [`MaildirFsError`] naming
+//! the path, unless the coroutine gives the failure a meaning of its own
+//! (a missing subdirectory listing nothing, a missing keyword file naming
+//! no keyword). [`FsError::Interrupted`] always ends it at once.
 
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    string::String,
-    vec::Vec,
+#[cfg(test)]
+pub(crate) mod script;
+
+use alloc::vec::Vec;
+
+use io_free::{
+    fs::{
+        FsDirCreate, FsDirEntry, FsDirRead, FsDirRemove, FsDirSync, FsError, FsFileCopy,
+        FsFileRead, FsFileRemove, FsFileSync, FsFileWrite, FsFileWriteMode, FsFileWriteParams,
+        FsKind, FsPathCanonicalize, FsPathMeta, FsPathRename,
+    },
+    io::Io,
+    vocab::Yields,
 };
+use log::warn;
+use thiserror::Error;
 
 use crate::path::MaildirFsPath;
 
-/// State yielded by a [`MaildirCoroutine::resume`] step.
-///
-/// Two-variant by design (matches std's `core::ops::CoroutineState`): any
-/// further variation lives inside the per-coroutine `Yield` type.
-#[derive(Debug)]
-pub enum MaildirCoroutineState<Y, R> {
-    /// Intermediate yield. The driver reacts to `Y` (perform the requested
-    /// filesystem / environment op, feed the answer back) and resumes the
-    /// coroutine again.
-    Yielded(Y),
-    /// Terminal yield. By convention `R = Result<Output, Error>`.
-    Complete(R),
+/// What every Maildir coroutine asks: io-free's filesystem requests but
+/// the ranged reads and writes and the truncation.
+pub trait MaildirIo:
+    Yields<FsPathMeta>
+    + Yields<FsPathRename>
+    + Yields<FsPathCanonicalize>
+    + Yields<FsDirRead>
+    + Yields<FsDirCreate>
+    + Yields<FsDirRemove>
+    + Yields<FsDirSync>
+    + Yields<FsFileRead>
+    + Yields<FsFileWrite>
+    + Yields<FsFileRemove>
+    + Yields<FsFileCopy>
+    + Yields<FsFileSync>
+{
 }
 
-/// Standard-shape Maildir coroutine.
-///
-/// Implementors own their internal state machine and declare their per-step
-/// `Yield` plus a terminal `Return`. The driver reacts to each `Yield` variant
-/// (run a filesystem op, sample the clock, look up the hostname) and resumes
-/// until `Complete`.
-pub trait MaildirCoroutine {
-    /// Intermediate value handed back on every step. Per-coroutine: each
-    /// implementor picks exactly the variants it needs.
-    type Yield;
-    /// Terminal value. By convention `Result<Output, Error>`; the "ok" arm
-    /// carries the operation's final output, the "error" arm carries the cause.
-    type Return;
-
-    /// Advances the coroutine one step.
-    ///
-    /// Pass [`None`] on the initial call or after a yield that does not request
-    /// data (e.g. [`MaildirYield::WantsFileCreate`]). Pass `Some(reply)`
-    /// carrying the answer to the previous yield (e.g.  the existence map for
-    /// [`MaildirYield::WantsFileExists`]).
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return>;
+impl<V> MaildirIo for V where
+    V: Yields<FsPathMeta>
+        + Yields<FsPathRename>
+        + Yields<FsPathCanonicalize>
+        + Yields<FsDirRead>
+        + Yields<FsDirCreate>
+        + Yields<FsDirRemove>
+        + Yields<FsDirSync>
+        + Yields<FsFileRead>
+        + Yields<FsFileWrite>
+        + Yields<FsFileRemove>
+        + Yields<FsFileCopy>
+        + Yields<FsFileSync>
+{
 }
 
-/// Standard I/O Yield used by every io-maildir coroutine.
+/// A filesystem request failed on a path.
 ///
-/// Mixes filesystem step requests with the four environmental inputs the
-/// Maildir delivery protocol needs to mint message identifiers (time, pid,
-/// counter, hostname).
-#[derive(Debug)]
-pub enum MaildirYield {
-    /// Driver must check each path for existence as a regular file and resume
-    /// with [`MaildirReply::FileExists`].
-    WantsFileExists(BTreeSet<MaildirFsPath>),
-
-    /// Driver must check each path for existence as a directory and resume with
-    /// [`MaildirReply::DirExists`].
-    WantsDirExists(BTreeSet<MaildirFsPath>),
-
-    /// Driver must list each directory's entries with their kind and
-    /// resume with [`MaildirReply::DirRead`].
-    WantsDirRead(BTreeSet<MaildirFsPath>),
-
-    /// Driver must read each file's bytes and resume with
-    /// [`MaildirReply::FileRead`].
-    WantsFileRead(BTreeSet<MaildirFsPath>),
-
-    /// Driver must write each `(path, bytes)` pair and resume with
-    /// [`MaildirReply::FileCreate`].
-    WantsFileCreate(BTreeMap<MaildirFsPath, Vec<u8>>),
-
-    /// Driver must create each directory (with parents) and resume with
-    /// [`MaildirReply::DirCreate`].
-    WantsDirCreate(BTreeSet<MaildirFsPath>),
-
-    /// Driver must recursively remove each directory and resume with
-    /// [`MaildirReply::DirRemove`].
-    WantsDirRemove(BTreeSet<MaildirFsPath>),
-
-    /// Driver must rename each `(from, to)` pair and resume with
-    /// [`MaildirReply::Rename`].
-    WantsRename(Vec<(MaildirFsPath, MaildirFsPath)>),
-
-    /// Driver must copy each `(from, to)` pair and resume with
-    /// [`MaildirReply::Copy`].
-    WantsCopy(Vec<(MaildirFsPath, MaildirFsPath)>),
-
-    /// Driver must flush each file to stable storage and resume with
-    /// [`MaildirReply::FileSync`].
-    WantsFileSync(BTreeSet<MaildirFsPath>),
-
-    /// Driver must flush each directory to stable storage, so the names
-    /// it holds survive a power cut, and resume with
-    /// [`MaildirReply::DirSync`].
-    WantsDirSync(BTreeSet<MaildirFsPath>),
-
-    /// Driver must supply the current Unix time and resume with
-    /// [`MaildirReply::Time`].
-    WantsTime,
-
-    /// Driver must supply the current process id and resume with
-    /// [`MaildirReply::Pid`].
-    WantsPid,
-
-    /// Driver must supply a number it gave to no other request in this
-    /// process, such as a count of its deliveries, and resume with
-    /// [`MaildirReply::Counter`].
-    WantsCounter,
-
-    /// Driver must supply the host name and resume with
-    /// [`MaildirReply::Hostname`].
-    WantsHostname,
+/// The host's own error, when it gave one, is the source of [`Self::err`].
+#[derive(Clone, Debug, Error)]
+#[error("{path}: {err}")]
+pub struct MaildirFsError {
+    /// The path the request named, its first one for a rename or a copy.
+    pub path: MaildirFsPath,
+    /// Why the request failed.
+    #[source]
+    pub err: FsError,
 }
 
-/// Reply fed back into [`MaildirCoroutine::resume`] by the driver.
-///
-/// One variant per [`MaildirYield`] request; the coroutine asserts the variant
-/// it expects and ignores the rest.
-#[derive(Clone, Debug)]
-pub enum MaildirReply {
-    /// Answer to [`MaildirYield::WantsFileExists`].
-    FileExists(BTreeMap<MaildirFsPath, bool>),
-
-    /// Answer to [`MaildirYield::WantsDirExists`].
-    DirExists(BTreeMap<MaildirFsPath, bool>),
-
-    /// Answer to [`MaildirYield::WantsDirRead`]: per directory, every
-    /// entry path with its kind.
-    DirRead(BTreeMap<MaildirFsPath, BTreeMap<MaildirFsPath, MaildirFileKind>>),
-
-    /// Answer to [`MaildirYield::WantsFileRead`].
-    FileRead(BTreeMap<MaildirFsPath, Vec<u8>>),
-
-    /// Acknowledgement of [`MaildirYield::WantsFileCreate`].
-    FileCreate,
-
-    /// Acknowledgement of [`MaildirYield::WantsDirCreate`].
-    DirCreate,
-
-    /// Acknowledgement of [`MaildirYield::WantsDirRemove`].
-    DirRemove,
-
-    /// Acknowledgement of [`MaildirYield::WantsRename`].
-    Rename,
-
-    /// Acknowledgement of [`MaildirYield::WantsCopy`].
-    Copy,
-
-    /// Acknowledgement of [`MaildirYield::WantsFileSync`].
-    FileSync,
-
-    /// Acknowledgement of [`MaildirYield::WantsDirSync`].
-    DirSync,
-
-    /// Answer to [`MaildirYield::WantsTime`].
-    Time {
-        /// Whole seconds elapsed since the Unix epoch.
-        secs: u64,
-        /// Sub-second remainder in nanoseconds.
-        nanos: u32,
-    },
-
-    /// Answer to [`MaildirYield::WantsPid`].
-    Pid(u32),
-
-    /// Answer to [`MaildirYield::WantsCounter`].
-    Counter(u32),
-
-    /// Answer to [`MaildirYield::WantsHostname`].
-    Hostname(String),
-}
-
-#[cfg(test)]
-impl MaildirReply {
-    /// Builds a [`Self::DirRead`] whose every entry is a regular file.
-    pub(crate) fn files(entries: BTreeMap<MaildirFsPath, BTreeSet<MaildirFsPath>>) -> Self {
-        let files = |names: BTreeSet<MaildirFsPath>| {
-            let names = names.into_iter();
-            names.map(|name| (name, MaildirFileKind::File)).collect()
-        };
-        let entries = entries.into_iter();
-        Self::DirRead(entries.map(|(dir, names)| (dir, files(names))).collect())
+impl MaildirFsError {
+    /// Builds the error of a request on `path`.
+    pub fn new(path: impl Into<MaildirFsPath>, err: FsError) -> Self {
+        let path = path.into();
+        Self { path, err }
     }
 
-    /// Builds the [`Self::DirRead`] of `dirs` over the entries of `tree`.
-    pub(crate) fn read(dirs: BTreeSet<MaildirFsPath>, tree: &[(&str, MaildirFileKind)]) -> Self {
-        let children = |dir: &MaildirFsPath| {
-            let entries = tree
-                .iter()
-                .map(|(path, kind)| (MaildirFsPath::from(*path), *kind));
-            entries
-                .filter(|(path, _)| path.parent() == Some(dir.as_str()))
-                .collect()
-        };
-        let mut entries = BTreeMap::new();
-        for dir in dirs {
-            let names = children(&dir);
-            entries.insert(dir, names);
-        }
-        Self::DirRead(entries)
+    /// Whether the host interrupted the request: the coroutine stopped at
+    /// once and left its work where it was.
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self.err, FsError::Interrupted)
     }
 }
 
-/// Kind of a directory entry, a symlink counting as what it points to.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum MaildirFileKind {
-    /// A regular file.
-    File,
-    /// A directory.
-    Dir,
-    /// Anything else: a socket, a device, a dangling symlink.
-    Other,
-    /// The entry was listed, then gone when its kind was read: renamed or
-    /// removed meanwhile. A driver reading both at once never reports it.
-    Missing,
+/// The error of a request on `path`, for `map_err`.
+pub(crate) fn at(path: &MaildirFsPath) -> impl FnOnce(FsError) -> MaildirFsError + '_ {
+    move |err| MaildirFsError::new(path.clone(), err)
 }
 
-/// Coroutine `?`: forwards `Yielded` (via `Into`), short-circuits on `Err`,
-/// evaluates to the inner `Ok` value.
-#[macro_export]
-macro_rules! maildir_try {
-    ($coroutine:expr, $arg:expr $(,)?) => {
-        match $crate::coroutine::MaildirCoroutine::resume($coroutine, $arg) {
-            $crate::coroutine::MaildirCoroutineState::Yielded(y) => {
-                return $crate::coroutine::MaildirCoroutineState::Yielded(y.into());
-            }
-            $crate::coroutine::MaildirCoroutineState::Complete(Err(err)) => {
-                return $crate::coroutine::MaildirCoroutineState::Complete(Err(err.into()));
-            }
-            $crate::coroutine::MaildirCoroutineState::Complete(Ok(value)) => value,
-        }
+/// Whether `path` is of `kind`, symbolic links followed.
+///
+/// Any failure but an interruption reads as no: a path that cannot be
+/// reached is no Maildir file or folder to work on.
+pub(crate) async fn is_kind<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+    kind: FsKind,
+) -> Result<bool, MaildirFsError> {
+    match io.path_meta(path.as_str()).await {
+        Ok(meta) => Ok(meta.kind == kind),
+        Err(FsError::Interrupted) => Err(at(path)(FsError::Interrupted)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The entries of the directory `path`, none when it is missing.
+pub(crate) async fn dir_entries<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+) -> Result<Vec<FsDirEntry>, MaildirFsError> {
+    match io.dir_read(path.as_str()).await {
+        Ok(entries) => Ok(entries),
+        Err(FsError::NotFound) => Ok(Vec::new()),
+        Err(err) => Err(at(path)(err)),
+    }
+}
+
+/// Creates the empty file `path` in the `tmp/` directory `tmp`, refusing
+/// to replace a file there ([`FsError::AlreadyExists`]): the check and
+/// the creation are one step, so the name is this operation's alone.
+///
+/// A `tmp/` gone since the Maildir was loaded (an empty-directory
+/// pruner, a sync or backup tool, a Maildir kept in git) fails the
+/// creation with [`FsError::NotFound`]: `tmp/` and its missing parents
+/// are then created and the creation asked once more. The request
+/// carries no byte, so asking it again costs no copy of a message.
+pub(crate) async fn tmp_file_create<V: MaildirIo>(
+    io: Io<V>,
+    tmp: &MaildirFsPath,
+    path: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    let params = || FsFileWriteParams {
+        path: path.as_str().into(),
+        bytes: Vec::new(),
+        mode: FsFileWriteMode::CreateNew,
+        private: false,
     };
+
+    match io.file_write(params()).await {
+        Err(FsError::NotFound) => (),
+        reply => return reply.map_err(at(path)),
+    }
+
+    io.dir_create(tmp.as_str()).await.map_err(at(tmp))?;
+    io.file_write(params()).await.map_err(at(path))
+}
+
+/// Writes `bytes` as the whole file `path`, which [`tmp_file_create`]
+/// created: the bytes are handed to the host as they are, never copied.
+///
+/// A write failing but for an interruption removes the file, as
+/// [`tmp_discard`] does, before failing naming it.
+pub(crate) async fn tmp_file_write<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+    bytes: Vec<u8>,
+) -> Result<(), MaildirFsError> {
+    let params = FsFileWriteParams {
+        path: path.as_str().into(),
+        bytes,
+        mode: FsFileWriteMode::Create,
+        private: false,
+    };
+
+    let err = match io.file_write(params).await {
+        Ok(()) => return Ok(()),
+        Err(err) => at(path)(err),
+    };
+
+    if !err.is_interrupted() {
+        tmp_discard(io, path).await?;
+    }
+
+    Err(err)
+}
+
+/// Fails with [`FsError::AlreadyExists`] naming `path` when something is
+/// there, symbolic links followed.
+///
+/// [`FsPathRename`] replaces a file at its target and the filesystem
+/// group has no rename refusing to, so this probe is how a delivery
+/// keeps from replacing an entry. It narrows the race with another
+/// process taking the name between the probe and the rename; it does not
+/// close it.
+pub(crate) async fn path_free<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    match io.path_meta(path.as_str()).await {
+        Ok(_) => Err(MaildirFsError::new(path.clone(), FsError::AlreadyExists)),
+        Err(FsError::NotFound) => Ok(()),
+        Err(err) => Err(at(path)(err)),
+    }
+}
+
+/// Renames `tmp`, the file this delivery wrote under `tmp/`, to `path`,
+/// unless [`path_free`] finds something there: `tmp` is then removed and
+/// the delivery fails naming `path`.
+///
+/// A `path` that is `tmp` itself, a delivery into `tmp/`, is renamed
+/// onto itself, which changes nothing.
+pub(crate) async fn tmp_rename<V: MaildirIo>(
+    io: Io<V>,
+    tmp: &MaildirFsPath,
+    path: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    if tmp != path
+        && let Err(err) = path_free(io, path).await
+    {
+        if !err.is_interrupted() {
+            tmp_discard(io, tmp).await?;
+        }
+        return Err(err);
+    }
+
+    rename(io, tmp, path).await
+}
+
+/// Removes `tmp`, the file a failed delivery wrote under `tmp/`.
+///
+/// A removal failing leaves a stray file in `tmp/`, which is no message:
+/// it is logged, and only an interruption fails.
+pub(crate) async fn tmp_discard<V: MaildirIo>(
+    io: Io<V>,
+    tmp: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    match io.file_remove(tmp.as_str()).await {
+        Ok(()) => Ok(()),
+        Err(FsError::Interrupted) => Err(at(tmp)(FsError::Interrupted)),
+        Err(err) => {
+            warn!("could not remove {tmp}: {err}");
+            Ok(())
+        }
+    }
+}
+
+/// Renames `from` to `to`.
+pub(crate) async fn rename<V: MaildirIo>(
+    io: Io<V>,
+    from: &MaildirFsPath,
+    to: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    let reply = io.path_rename(from.as_str(), to.as_str()).await;
+    reply.map_err(at(from))
+}
+
+/// Flushes the file `path` to stable storage.
+pub(crate) async fn file_sync<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    io.file_sync(path.as_str()).await.map_err(at(path))
+}
+
+/// Flushes the directory `path` to stable storage.
+pub(crate) async fn dir_sync<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+) -> Result<(), MaildirFsError> {
+    io.dir_sync(path.as_str()).await.map_err(at(path))
 }

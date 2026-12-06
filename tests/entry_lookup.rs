@@ -1,24 +1,24 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::MaildirClient,
-    entry::{copy::MaildirEntryCopy, r#move::MaildirEntryMove},
+    client::{MaildirClient, MaildirClientStd},
+    entry::locate::MaildirEntryLocateOutput,
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
 };
 use tempfile::tempdir;
 
-fn fixture() -> (tempfile::TempDir, MaildirClient, Maildir) {
+fn fixture() -> (tempfile::TempDir, MaildirClientStd, Maildir) {
     let dir = tempdir().expect("temporary maildir");
     for subdir in ["new", "cur", "tmp"] {
         fs::create_dir(dir.path().join(subdir)).expect("create subdirectory");
     }
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
     let maildir = Maildir::from_path(root.clone());
-    (dir, MaildirClient::new(root), maildir)
+    (dir, MaildirClientStd::new(root), maildir)
 }
 
 fn put(maildir: &Maildir, subdir: &str, name: &str, bytes: &[u8]) {
@@ -48,7 +48,7 @@ fn snapshot(maildir: &Maildir) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn listed_plain_and_suffixed_entries_round_trip_without_mutation() {
-    let (_dir, client, maildir) = fixture();
+    let (_dir, mut client, maildir) = fixture();
     let new_plain = b"Subject: plain\r\n\r\nnew plain";
     let new_suffixed = b"Subject: suffixed\r\n\r\nnew suffixed";
     let cur_plain = b"Subject: current\r\n\r\ncur plain";
@@ -76,12 +76,16 @@ fn listed_plain_and_suffixed_entries_round_trip_without_mutation() {
             true,
         ),
     ] {
-        let listed = client.list_entries(maildir.clone()).unwrap();
+        let listed = client.entry_list(&maildir).unwrap();
         let entry = listed.iter().find(|entry| entry.id() == Some(id)).unwrap();
-        let got = client.get(maildir.clone(), id).unwrap();
+        let got = client.entry_get(&maildir, id).unwrap();
         assert_eq!(got.contents(), body);
         assert_eq!(got.path(), entry.path());
-        let (path, actual_subdir, flags) = client.locate(maildir.clone(), id).unwrap();
+        let MaildirEntryLocateOutput {
+            path,
+            subdir: actual_subdir,
+            flags,
+        } = client.entry_locate(&maildir, id).unwrap();
         assert_eq!(actual_subdir, subdir);
         assert_eq!(path, *entry.path());
         assert_eq!(flags.contains(&MaildirFlag::Flagged), flagged);
@@ -95,28 +99,28 @@ fn listed_plain_and_suffixed_entries_round_trip_without_mutation() {
 
 #[test]
 fn overlapping_and_prefix_ids_resolve_only_exact_entries() {
-    let (_dir, client, maildir) = fixture();
+    let (_dir, mut client, maildir) = fixture();
     put(&maildir, "cur", "abc:2,S", b"short");
     put(&maildir, "cur", "abc123:2,F", b"long");
     put(&maildir, "cur", "12345:2,S", b"numeric");
     assert_eq!(
-        client.get(maildir.clone(), "abc").unwrap().contents(),
+        client.entry_get(&maildir, "abc").unwrap().contents(),
         b"short"
     );
     assert_eq!(
-        client.get(maildir.clone(), "abc123").unwrap().contents(),
+        client.entry_get(&maildir, "abc123").unwrap().contents(),
         b"long"
     );
-    assert!(client.get(maildir.clone(), "missing").is_err());
-    assert!(client.get(maildir, "1").is_err());
+    assert!(client.entry_get(&maildir, "missing").is_err());
+    assert!(client.entry_get(&maildir, "1").is_err());
 }
 
 #[test]
 fn delete_exact_id_leaves_prefix_neighbor_untouched() {
-    let (_dir, client, maildir) = fixture();
+    let (_dir, mut client, maildir) = fixture();
     put(&maildir, "cur", "abc:2,S", b"requested");
     put(&maildir, "cur", "abc123:2,F", b"neighbor");
-    client.delete_entry(maildir.clone(), "abc").unwrap();
+    client.entry_delete(&maildir, "abc").unwrap();
     assert!(!Path::new(&(maildir.path().as_str().to_owned() + "/cur/abc:2,S")).exists());
     assert_eq!(
         fs::read(maildir.path().as_str().to_owned() + "/cur/abc123:2,F").unwrap(),
@@ -126,14 +130,14 @@ fn delete_exact_id_leaves_prefix_neighbor_untouched() {
 
 #[test]
 fn matching_directory_is_not_a_message_file() {
-    let (_dir, client, maildir) = fixture();
+    let (_dir, mut client, maildir) = fixture();
     fs::create_dir(maildir.path().as_str().to_owned() + "/cur/folder").unwrap();
-    assert!(client.get(maildir, "folder").is_err());
+    assert!(client.entry_get(&maildir, "folder").is_err());
 }
 
 #[test]
 fn full_basename_reads_and_flagged_new_entries_keep_their_identity() {
-    let (_dir, client, maildir) = fixture();
+    let (_dir, mut client, maildir) = fixture();
     let sep = maildir.separator;
     put(
         &maildir,
@@ -144,20 +148,28 @@ fn full_basename_reads_and_flagged_new_entries_keep_their_identity() {
     put(&maildir, "new", &format!("new-id{sep}2,F"), b"flagged new");
 
     let full = format!("full-id{sep}2,F");
-    let got = client.get(maildir.clone(), &full).unwrap();
+    let got = client.entry_get(&maildir, &full).unwrap();
     assert_eq!(got.contents(), b"full basename");
-    let (path, subdir, flags) = client.locate(maildir.clone(), &full).unwrap();
+    let MaildirEntryLocateOutput {
+        path,
+        subdir,
+        flags,
+    } = client.entry_locate(&maildir, &full).unwrap();
     assert_eq!(path.file_name(), Some(full.as_str()));
     assert_eq!(subdir, MaildirSubdir::Cur);
     assert!(flags.contains(&MaildirFlag::Flagged));
     client
-        .add_flags(
-            maildir.clone(),
+        .flags_add(
+            &maildir,
             &full,
-            MaildirFlags::from_iter([MaildirFlag::Seen]),
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
         )
         .unwrap();
-    let (updated, _, updated_flags) = client.locate(maildir.clone(), "full-id").unwrap();
+    let MaildirEntryLocateOutput {
+        path: updated,
+        flags: updated_flags,
+        ..
+    } = client.entry_locate(&maildir, "full-id").unwrap();
     assert!(updated_flags.contains(&MaildirFlag::Seen));
     assert!(updated_flags.contains(&MaildirFlag::Flagged));
     assert_eq!(
@@ -165,19 +177,19 @@ fn full_basename_reads_and_flagged_new_entries_keep_their_identity() {
         Some(format!("full-id{sep}2,FS").as_str())
     );
 
-    let listed = client.list_entries(maildir.clone()).unwrap();
+    let listed = client.entry_list(&maildir).unwrap();
     let listed_new = listed
         .iter()
         .find(|entry| entry.id() == Some("new-id"))
         .unwrap();
     assert!(listed_new.flags().contains(&MaildirFlag::Flagged));
-    let got_new = client.get(maildir.clone(), "new-id").unwrap();
+    let got_new = client.entry_get(&maildir, "new-id").unwrap();
     assert_eq!(got_new.contents(), b"flagged new");
     assert!(
         client
-            .locate(maildir, "new-id")
+            .entry_locate(&maildir, "new-id")
             .unwrap()
-            .2
+            .flags
             .contains(&MaildirFlag::Flagged)
     );
 }
@@ -192,13 +204,17 @@ fn traversal_input_cannot_read_a_sibling_fixture() {
     fs::write(root_path.join("sibling/cur/secret:2,S"), b"outside fixture").unwrap();
     let root = MaildirFsPath::new(root_path.to_string_lossy().into_owned());
     let maildir = Maildir::from_path(root.clone());
-    let client = MaildirClient::new(root);
-    assert!(client.get(maildir, "../sibling/cur/secret:2,S").is_err());
+    let mut client = MaildirClientStd::new(root);
+    assert!(
+        client
+            .entry_get(&maildir, "../sibling/cur/secret:2,S")
+            .is_err()
+    );
 }
 
 #[test]
 fn prefix_failures_do_not_mutate_any_message_or_destination() {
-    let (_dir, client, source) = fixture();
+    let (_dir, mut client, source) = fixture();
     let target_root = source.path().as_str().to_owned() + "/target";
     for subdir in ["new", "cur", "tmp"] {
         fs::create_dir_all(format!("{target_root}/{subdir}")).unwrap();
@@ -210,48 +226,31 @@ fn prefix_failures_do_not_mutate_any_message_or_destination() {
     let flags = MaildirFlags::from_iter([MaildirFlag::Seen]);
 
     let errors = [
-        format!("{:?}", client.get(source.clone(), "abc").unwrap_err()),
-        format!(
-            "{:?}",
-            client.delete_entry(source.clone(), "abc").unwrap_err()
-        ),
+        format!("{:?}", client.entry_get(&source, "abc").unwrap_err()),
+        format!("{:?}", client.entry_delete(&source, "abc").unwrap_err()),
         format!(
             "{:?}",
             client
-                .run(MaildirEntryMove::new(
-                    "abc",
-                    source.clone(),
-                    target.clone(),
-                    None
-                ))
+                .entry_move("abc", &source, &target, None)
                 .unwrap_err()
         ),
         format!(
             "{:?}",
             client
-                .run(MaildirEntryCopy::new(
-                    "abc",
-                    source.clone(),
-                    target.clone(),
-                    None
-                ))
+                .entry_copy("abc", &source, &target, None)
                 .unwrap_err()
         ),
         format!(
             "{:?}",
-            client
-                .add_flags(source.clone(), "abc", flags.clone())
-                .unwrap_err()
+            client.flags_add(&source, "abc", &flags).unwrap_err()
         ),
         format!(
             "{:?}",
-            client
-                .remove_flags(source.clone(), "abc", flags.clone())
-                .unwrap_err()
+            client.flags_remove(&source, "abc", &flags).unwrap_err()
         ),
         format!(
             "{:?}",
-            client.set_flags(source.clone(), "abc", flags).unwrap_err()
+            client.flags_set(&source, "abc", &flags).unwrap_err()
         ),
     ];
     for error in errors {
@@ -266,7 +265,7 @@ fn prefix_failures_do_not_mutate_any_message_or_destination() {
 
 #[test]
 fn exact_copy_and_move_find_flagged_new_entries() {
-    let (_dir, client, source) = fixture();
+    let (_dir, mut client, source) = fixture();
     let target_root = source.path().as_str().to_owned() + "/target";
     for subdir in ["new", "cur", "tmp"] {
         fs::create_dir_all(format!("{target_root}/{subdir}")).unwrap();
@@ -277,14 +276,9 @@ fn exact_copy_and_move_find_flagged_new_entries() {
     put(&source, "new", &name, b"selected source");
 
     client
-        .run(MaildirEntryCopy::new(
-            &name,
-            source.clone(),
-            target.clone(),
-            Some(MaildirSubdir::New),
-        ))
+        .entry_copy(&name, &source, &target, Some(MaildirSubdir::New))
         .unwrap();
-    let copied = client.list_entries(target.clone()).unwrap();
+    let copied = client.entry_list(&target).unwrap();
     assert_eq!(copied.len(), 1);
     assert_eq!(
         fs::read(copied.iter().next().unwrap().path().as_str()).unwrap(),
@@ -293,15 +287,8 @@ fn exact_copy_and_move_find_flagged_new_entries() {
     assert!(copied.iter().next().unwrap().flags().is_empty());
     assert!(Path::new(&(source.path().as_str().to_owned() + "/new/" + &name)).exists());
 
-    client
-        .run(MaildirEntryMove::new(
-            "chosen",
-            source.clone(),
-            target.clone(),
-            None,
-        ))
-        .unwrap();
-    let moved = client.list_entries(target.clone()).unwrap();
+    client.entry_move("chosen", &source, &target, None).unwrap();
+    let moved = client.entry_list(&target).unwrap();
     assert_eq!(moved.len(), 2);
     assert!(moved.iter().all(|entry| entry.flags().is_empty()));
     assert!(!Path::new(&(source.path().as_str().to_owned() + "/new/" + &name)).exists());
@@ -309,25 +296,15 @@ fn exact_copy_and_move_find_flagged_new_entries() {
     let explicit_copy = format!("explicit-copy{sep}2,F");
     put(&source, "new", &explicit_copy, b"explicit copy");
     client
-        .run(MaildirEntryCopy::new(
-            "explicit-copy",
-            source.clone(),
-            target.clone(),
-            Some(MaildirSubdir::Cur),
-        ))
+        .entry_copy("explicit-copy", &source, &target, Some(MaildirSubdir::Cur))
         .unwrap();
 
     let explicit_move = format!("explicit-move{sep}2,F");
     put(&source, "new", &explicit_move, b"explicit move");
     client
-        .run(MaildirEntryMove::new(
-            &explicit_move,
-            source.clone(),
-            target.clone(),
-            Some(MaildirSubdir::Cur),
-        ))
+        .entry_move(&explicit_move, &source, &target, Some(MaildirSubdir::Cur))
         .unwrap();
-    let final_entries = client.list_entries(target.clone()).unwrap();
+    let final_entries = client.entry_list(&target).unwrap();
     assert_eq!(final_entries.len(), 4);
     let flagged = final_entries
         .iter()

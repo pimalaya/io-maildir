@@ -2,10 +2,11 @@
 
 Maildir client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 3 layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole Maildir logic, usable anywhere
-- Mid-level **std client**: a standard, blocking client driving the coroutines against the local filesystem
+- Low-level **I/O-free** coroutines: no_std `async fn`s over [io-free](https://github.com/pimalaya/io-free) containing the whole Maildir logic, usable anywhere
+- Mid-level **client traits** (`client` feature, no_std): implement one `run` method against your own filesystem and inherit every operation
+- High-level **std client** (`std` feature): a standard, blocking client answering the coroutines against the local filesystem
 
 ## Table of contents
 
@@ -21,16 +22,17 @@ This library is composed of 2 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines; no filesystem calls, no async runtime, run them from any blocking, async or fuzz harness.
-- **Maildir delivery**: write to the temporary directory, then atomically rename into place, minting a unique identifier from the current time, process id and hostname.
+- **I/O-free coroutines**: no_std `async fn`s asking io-free's filesystem requests, one path each; no filesystem calls, no async runtime, run them from any blocking, async or fuzz harness.
+- **Maildir delivery**: write to the temporary directory, then atomically rename into place, minting a unique identifier from the current time, process id, a counter and hostname, given to the coroutine by its caller.
 - **Mailbox lifecycle**: create, delete, list and rename Maildirs by logical name.
 - **Layouts**: the nested layout, plain Maildir being its zero-subfolder case, and the Maildir++ flat-dotted layout with the root as inbox.
 - **Flags**: read and rewrite the standard flag letters carried in the entry filename info suffix.
 - **Custom keywords**: round-trip keywords with no standard letter through the dovecot-keywords sidecar or an inline header.
-- **Standard client**: a blocking client driving the coroutines against the local filesystem.
+- **Client traits**: a blocking and an async trait carrying every operation over one `run` method.
+- **Standard client**: a blocking client answering the coroutines against the local filesystem with pimalaya-stream's `FsHost`.
 
 > [!TIP]
-> I/O Maildir is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the optional client and parser layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-maildir/latest/features).
+> I/O Maildir is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the optional client, std and parser layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-maildir/latest/features).
 
 ## Specification coverage
 

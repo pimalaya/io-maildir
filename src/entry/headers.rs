@@ -8,7 +8,9 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::flag::KeywordHeader;
+use log::warn;
+
+use crate::flag::{KeywordHeader, is_valid_keyword};
 
 /// Extracts values from `header`, splitting on `header.separator()`.
 ///
@@ -53,11 +55,11 @@ pub fn strip_headers(bytes: &[u8], names: &[&str]) -> Vec<u8> {
         let line_end = find_line_end(bytes, cursor);
         let (logical, next) = read_unfolded(bytes, cursor, line_end, header_end);
 
-        if let Some(name) = header_name(&logical) {
-            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                cursor = next;
-                continue;
-            }
+        if let Some(name) = header_name(&logical)
+            && names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            cursor = next;
+            continue;
         }
 
         out.extend_from_slice(&bytes[cursor..next]);
@@ -88,14 +90,14 @@ pub fn inject_header(bytes: &[u8], name: &str, value: &str) -> Vec<u8> {
         let line_end = find_line_end(bytes, cursor);
         let (logical, next) = read_unfolded(bytes, cursor, line_end, header_end);
 
-        if let Some(hname) = header_name(&logical) {
-            if hname.eq_ignore_ascii_case("Date") {
-                let mut out = Vec::with_capacity(bytes.len() + payload.len());
-                out.extend_from_slice(&bytes[..next]);
-                out.extend_from_slice(&payload);
-                out.extend_from_slice(&bytes[next..]);
-                return out;
-            }
+        if let Some(hname) = header_name(&logical)
+            && hname.eq_ignore_ascii_case("Date")
+        {
+            let mut out = Vec::with_capacity(bytes.len() + payload.len());
+            out.extend_from_slice(&bytes[..next]);
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(&bytes[next..]);
+            return out;
         }
 
         cursor = next;
@@ -105,6 +107,47 @@ pub fn inject_header(bytes: &[u8], name: &str, value: &str) -> Vec<u8> {
     out.extend_from_slice(&payload);
     out.extend_from_slice(bytes);
     out
+}
+
+/// Injects `keywords` into `bytes` as a `header` line, after `Date:`,
+/// joined by the header's separator.
+///
+/// A keyword that would not read back from the header (one
+/// [`is_valid_keyword`] refuses, or holding the header's separator) is
+/// dropped with a warning: it would split into several corrupted ones,
+/// or into header lines, so dropping beats corrupting. With no keyword
+/// left, `bytes` are given back as they are.
+pub(crate) fn inject_keywords(
+    bytes: Vec<u8>,
+    header: KeywordHeader,
+    keywords: &[String],
+) -> Vec<u8> {
+    let separator = header.separator();
+    let name = header.header_name();
+
+    let safe: Vec<&str> = keywords
+        .iter()
+        .filter(|k| {
+            if is_valid_keyword(k) && !k.contains(separator) {
+                true
+            } else {
+                warn!("keyword {k:?} would not read back from the {name} header, dropping it");
+                false
+            }
+        })
+        .map(String::as_str)
+        .collect();
+
+    if safe.is_empty() {
+        return bytes;
+    }
+
+    let joint = match separator {
+        ' ' => " ",
+        _ => ", ",
+    };
+
+    inject_header(&bytes, name, &safe.join(joint))
 }
 
 fn find_line_end(bytes: &[u8], start: usize) -> usize {

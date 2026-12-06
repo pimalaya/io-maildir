@@ -3,11 +3,13 @@
 //! subdirectories and the [`MaildirError`] validation error.
 //!
 //! The I/O-free coroutines managing the tree live in the submodules
-//! next to this file: [`create`], [`delete`], [`list`] and [`rename`].
+//! next to this file: [`create`], [`delete`], [`list`], [`load`] and
+//! [`rename`].
 
 pub mod create;
 pub mod delete;
 pub mod list;
+pub mod load;
 pub mod rename;
 
 use core::{

@@ -2,13 +2,13 @@
 
 ## I/O-free coroutines
 
-Every Maildir operation is a resumable state machine that computes the next filesystem or environment operation and yields a request for it, instead of performing the operation itself. The caller performs the request and resumes the coroutine with the answer. This keeps the whole Maildir logic in a no_std core usable from a blocking driver, an async runtime or an in-memory test harness, with no I/O baked in.
+Every Maildir operation is a plain `async fn` over io-free that asks the filesystem requests it needs, one path per request, instead of performing them itself. The caller answers each request through an io-free pump. This keeps the whole Maildir logic in a no_std core usable from a blocking host, an async runtime or an in-memory test harness, with no I/O baked in.
 
-The vocabulary lives in the coroutine module: the MaildirCoroutine trait, the MaildirYield request enum (filesystem create/read/exists/rename/copy/remove/sync plus the time/pid/counter/hostname environment inputs), the MaildirReply answer enum and the two-variant MaildirCoroutineState. The maildir_try! macro is the coroutine equivalent of the question-mark operator, forwarding yields and short-circuiting on error.
+The requests are io-free's shared filesystem group (metadata, directory read, create, remove and sync, file read, write, copy, remove and sync, rename, canonical path). The coroutine module holds the MaildirIo bound naming the ones Maildir asks, so a coroutine runs over io-free's own Fs vocabulary or over any application vocabulary embedding the group, and the MaildirFsError naming the path a request failed on. The wall clock, the process id, a counter and the host name a delivery names its entry after are no requests: they come in a MaildirUnique given to the coroutine before it runs, which the std client draws from the process.
 
 ## Concepts as modules
 
-The tree lives under maildir (the cur/new/tmp lifecycle: create, delete, list, rename), entries under entry (the delivery protocol and the store/get/list/locate/copy/move lifecycle), flags under flag (the info-suffix rewrite plus the new to cur move it implies: add, remove, set) and the dovecot-keywords sidecar under dovecot. Each concept folder keeps its coroutines next to a sibling file holding the shared types they operate on.
+The tree lives under maildir (the cur/new/tmp lifecycle: create, delete, list, load, rename), entries under entry (the delivery protocol and the store/get/read/list/locate/copy/move/delete lifecycle), flags under flag (the info-suffix rewrite plus the new to cur move it implies: add, remove, set) and the dovecot-keywords sidecar under dovecot. Each concept folder keeps its coroutines next to a sibling file holding the shared types they operate on.
 
 ## Path split and layout resolution
 
@@ -16,6 +16,10 @@ Two path types keep the logical and the physical apart. MaildirFsPath is the lit
 
 ## Keyword strategies
 
-Maildir encodes only the six IANA flag letters in the filename. Custom keywords round-trip through one of two optional strategies, both driven by the std client: the dovecot-keywords sidecar mapping slot letters to keyword strings, or an inline X-Keywords / X-Label header injected into and stripped from the message body.
+Maildir encodes only the six IANA flag letters in the filename. Custom keywords round-trip through one of two optional strategies, chosen by the MaildirOptions a coroutine is given: the dovecot-keywords sidecar mapping slot letters to keyword strings, or an inline X-Keywords / X-Label header injected into and stripped from the message body.
 
-The client owns both ends of that round trip, so a read resolves what a store serialised: the entries it hands back carry their keywords already resolved, against the sidecar of the Maildir they were listed from and the header it was told to read. A caller reads MaildirFullEntry::flags rather than interpreting a filename itself, which is what keeps the meaning of a Maildir name in one place. The composition itself is I/O-free, in MaildirFlags::with_keywords; the client only supplies the loaded table and the setting.
+The coroutines own both ends of that round trip, so a read resolves what a store serialised: the entries they hand back carry their keywords already resolved, against the sidecar of the Maildir they were listed from and the header the options name. A caller reads MaildirFullEntry::flags rather than interpreting a filename itself, which is what keeps the meaning of a Maildir name in one place. The composition itself is pure, in MaildirFlags::with_keywords; the coroutines only load the table.
+
+## Client surfaces
+
+The client module carries the MaildirClient and MaildirClientAsync traits: an implementor writes run (pumping a coroutine against its filesystem), store and unique, and inherits every operation, each one coroutine. The traits need the client feature alone, no std. MaildirClientStd, under the std feature, answers the requests with pimalaya-stream's FsHost, acknowledges the syncs without flushing when skip_sync is set, and adds a threaded batch read.

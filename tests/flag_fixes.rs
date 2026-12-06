@@ -4,12 +4,13 @@
 //! still in the new subdirectory, where a Maildir name has no info
 //! suffix to hold a flag.
 
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
 use std::path::Path;
 
 use io_maildir::{
-    client::MaildirClient,
+    client::{MaildirClient, MaildirClientStd},
+    entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
@@ -29,9 +30,9 @@ fn eml() -> Vec<u8> {
     .into_bytes()
 }
 
-fn setup(client: &MaildirClient) -> Maildir {
-    client.create_maildir("inbox").expect("create inbox");
-    client.load_maildir("inbox").expect("load inbox")
+fn setup(client: &mut MaildirClientStd) -> Maildir {
+    client.maildir_create("inbox").expect("create inbox");
+    client.maildir_load("inbox").expect("load inbox")
 }
 
 #[test]
@@ -40,23 +41,16 @@ fn adding_a_flag_moves_the_entry_out_of_new() {
     let dir = tempdir().unwrap();
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
 
-    let client = MaildirClient::new(root);
-    let inbox = setup(&client);
+    let mut client = MaildirClientStd::new(root);
+    let inbox = setup(&mut client);
 
-    let (id, path) = client
-        .store(
-            inbox.clone(),
-            MaildirSubdir::New,
-            MaildirFlags::default(),
-            eml(),
-        )
+    let MaildirEntryStoreOutput { id, path } = client
+        .entry_store(&inbox, MaildirSubdir::New, &MaildirFlags::default(), eml())
         .expect("store message in new");
     assert_eq!(path, inbox.new().join(&id));
 
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    client
-        .add_flags(inbox.clone(), &id, seen)
-        .expect("add seen flag");
+    client.flags_add(&inbox, &id, &seen).expect("add seen flag");
 
     assert!(
         !Path::new(path.as_str()).exists(),
@@ -69,7 +63,13 @@ fn adding_a_flag_moves_the_entry_out_of_new() {
     );
 
     // The id is what a caller stored, so it has to survive the move.
-    let (located, subdir, flags) = client.locate(inbox, &id).expect("locate moved entry");
+    let MaildirEntryLocateOutput {
+        path: located,
+        subdir,
+        flags,
+    } = client
+        .entry_locate(&inbox, &id)
+        .expect("locate moved entry");
     assert_eq!(located, moved);
     assert_eq!(subdir, MaildirSubdir::Cur);
     assert!(flags.contains(&MaildirFlag::Seen));
@@ -81,27 +81,23 @@ fn removing_an_absent_flag_leaves_the_entry_in_new() {
     let dir = tempdir().unwrap();
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
 
-    let client = MaildirClient::new(root);
-    let inbox = setup(&client);
+    let mut client = MaildirClientStd::new(root);
+    let inbox = setup(&mut client);
 
-    let (id, path) = client
-        .store(
-            inbox.clone(),
-            MaildirSubdir::New,
-            MaildirFlags::default(),
-            eml(),
-        )
+    let MaildirEntryStoreOutput { id, path } = client
+        .entry_store(&inbox, MaildirSubdir::New, &MaildirFlags::default(), eml())
         .expect("store message in new");
 
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
     client
-        .remove_flags(inbox.clone(), &id, seen)
+        .flags_remove(&inbox, &id, &seen)
         .expect("remove seen flag");
 
     assert!(
         Path::new(path.as_str()).exists(),
         "a write that clears nothing must leave the entry unread in new",
     );
-    let (_, subdir, _) = client.locate(inbox, &id).expect("locate entry");
+    let MaildirEntryLocateOutput { subdir, .. } =
+        client.entry_locate(&inbox, &id).expect("locate entry");
     assert_eq!(subdir, MaildirSubdir::New);
 }

@@ -1,9 +1,9 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::MaildirClient,
+    client::{MaildirClient, MaildirClientStd},
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
 };
@@ -11,15 +11,15 @@ use tempfile::tempdir;
 
 /// A root Maildir whose `dovecot-keywords` file holds `table`, and a
 /// client resolving keywords through it.
-fn store_with(root: &Path, table: &[u8]) -> (MaildirClient, Maildir) {
+fn store_with(root: &Path, table: &[u8]) -> (MaildirClientStd, Maildir) {
     for subdir in ["cur", "new", "tmp"] {
         fs::create_dir_all(root.join(subdir)).unwrap();
     }
     fs::write(root.join("dovecot-keywords"), table).unwrap();
 
-    let mut client = MaildirClient::new(root.to_string_lossy().into_owned());
-    client.dovecot_keywords = true;
-    let maildir = client.load_maildir("").unwrap();
+    let mut client = MaildirClientStd::new(root.to_string_lossy().into_owned());
+    client.options.dovecot_keywords = true;
+    let maildir = client.maildir_load("").unwrap();
 
     (client, maildir)
 }
@@ -39,13 +39,13 @@ fn names(root: &Path, subdir: &str) -> Vec<String> {
 fn a_new_keyword_keeps_the_lines_beyond_the_letters() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (client, maildir) = store_with(root, b"0 $Junk\n26 Beyond\n30 Far\n");
+    let (mut client, maildir) = store_with(root, b"0 $Junk\n26 Beyond\n30 Far\n");
 
     client
-        .store(
-            maildir,
+        .entry_store(
+            &maildir,
             MaildirSubdir::Cur,
-            keyword("Work"),
+            &keyword("Work"),
             b"\r\n".to_vec(),
         )
         .unwrap();
@@ -62,17 +62,17 @@ fn a_file_that_does_not_parse_is_not_rewritten() {
     for file in files {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        let (client, maildir) = store_with(root, file);
+        let (mut client, maildir) = store_with(root, file);
         fs::write(root.join("cur/1.host:2,a"), b"\r\n").unwrap();
 
-        let stored = client.store(
-            maildir.clone(),
+        let stored = client.entry_store(
+            &maildir,
             MaildirSubdir::Cur,
-            keyword("Work"),
+            &keyword("Work"),
             b"\r\n".to_vec(),
         );
         assert!(stored.is_err());
-        let added = client.add_flags(maildir, "1.host", keyword("Work"));
+        let added = client.flags_add(&maildir, "1.host", &keyword("Work"));
         assert!(added.is_err());
 
         assert_eq!(fs::read(root.join("dovecot-keywords")).unwrap(), file);
@@ -85,10 +85,10 @@ fn a_file_that_does_not_parse_is_not_rewritten() {
 fn a_file_holding_a_stray_line_still_names_its_keywords() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (client, maildir) = store_with(root, b"0 $Junk\nnot a slot\n");
+    let (mut client, maildir) = store_with(root, b"0 $Junk\nnot a slot\n");
     fs::write(root.join("cur/1.host:2,a"), b"\r\n").unwrap();
 
-    let entry = client.get(maildir, "1.host").unwrap();
+    let entry = client.entry_get(&maildir, "1.host").unwrap();
     let flags: Vec<&MaildirFlag> = entry.flags().iter().collect();
     assert_eq!(flags, [&MaildirFlag::keyword("$Junk")]);
 }
@@ -96,13 +96,13 @@ fn a_file_holding_a_stray_line_still_names_its_keywords() {
 #[test]
 fn a_copy_into_a_file_that_does_not_parse_delivers_nothing() {
     let dir = tempdir().unwrap();
-    let (client, source) = store_with(&dir.path().join("A"), b"0 $Important\n");
+    let (mut client, source) = store_with(&dir.path().join("A"), b"0 $Important\n");
     let (_, target) = store_with(&dir.path().join("B"), b"0 $Junk\nnot a slot\n");
     fs::write(dir.path().join("A/cur/1.host:2,Sa"), b"\r\n").unwrap();
 
-    let copied = client.copy("1.host", source.clone(), target.clone(), None);
+    let copied = client.entry_copy("1.host", &source, &target, None);
     assert!(copied.is_err());
-    let moved = client.r#move("1.host", source, target, None);
+    let moved = client.entry_move("1.host", &source, &target, None);
     assert!(moved.is_err());
 
     assert_eq!(names(&dir.path().join("A"), "cur"), ["1.host:2,Sa"]);
@@ -120,7 +120,7 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
 
     let dir = tempdir().unwrap();
     let root = dir.path().join("A");
-    let (client, source) = store_with(&root, b"0 $Important\n");
+    let (mut client, source) = store_with(&root, b"0 $Important\n");
     let (_, target) = store_with(&dir.path().join("B"), b"0 $Junk\n");
     fs::write(root.join("cur/1.host:2,Sa"), b"\r\n").unwrap();
     fs::write(root.join("cur/2.host:2,S"), b"\r\n").unwrap();
@@ -131,9 +131,9 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
         return;
     }
 
-    let copied = client.copy("1.host", source.clone(), target.clone(), None);
+    let copied = client.entry_copy("1.host", &source, &target, None);
     assert!(copied.is_err());
-    let moved = client.r#move("1.host", source.clone(), target.clone(), None);
+    let moved = client.entry_move("1.host", &source, &target, None);
     assert!(moved.is_err());
 
     assert!(names(&root, "cur").contains(&String::from("1.host:2,Sa")));
@@ -142,7 +142,7 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
     let table = fs::read(dir.path().join("B/dovecot-keywords")).unwrap();
     assert_eq!(table, b"0 $Junk\n");
 
-    client.r#move("2.host", source, target, None).unwrap();
+    client.entry_move("2.host", &source, &target, None).unwrap();
     assert_eq!(names(&root, "cur"), ["1.host:2,Sa"]);
     assert_eq!(names(&dir.path().join("B"), "cur").len(), 1);
 }
@@ -151,16 +151,16 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
 fn a_keyword_differing_by_case_takes_the_slot_the_file_names() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (client, maildir) = store_with(root, b"0 $Forwarded\n");
+    let (mut client, maildir) = store_with(root, b"0 $Forwarded\n");
     fs::write(root.join("cur/1.host:2,"), b"\r\n").unwrap();
 
     client
-        .add_flags(maildir.clone(), "1.host", keyword("$forwarded"))
+        .flags_add(&maildir, "1.host", &keyword("$forwarded"))
         .unwrap();
     assert_eq!(names(root, "cur"), ["1.host:2,a"]);
 
     client
-        .remove_flags(maildir, "1.host", keyword("$FORWARDED"))
+        .flags_remove(&maildir, "1.host", &keyword("$FORWARDED"))
         .unwrap();
     assert_eq!(names(root, "cur"), ["1.host:2,"]);
 

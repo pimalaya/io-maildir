@@ -1,9 +1,13 @@
+//! # Name guards
+//!
+//! Reserved names, traversals and line breaks are refused before any write.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::store::MaildirEntryStoreOutput,
     flag::{KeywordHeader, MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,

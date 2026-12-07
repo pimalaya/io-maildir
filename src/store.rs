@@ -1,3 +1,5 @@
+//! # Maildir store
+//!
 //! Layout-aware view of a Maildir tree.
 //!
 //! Wraps the filesystem root with the layout convention used to map a
@@ -25,16 +27,6 @@ pub struct MaildirStore {
     /// section. The colon by default; `;` or `!` in a store kept on a
     /// filesystem that reserves the colon.
     pub separator: char,
-}
-
-impl Default for MaildirStore {
-    fn default() -> Self {
-        Self {
-            root: MaildirFsPath::default(),
-            maildirpp: false,
-            separator: SEPARATOR,
-        }
-    }
 }
 
 impl MaildirStore {
@@ -110,148 +102,12 @@ impl MaildirStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::{
-        path::{MaildirFsPath, MaildirPath},
-        store::MaildirStore,
-    };
-
-    #[test]
-    fn resolve_fs_empty_is_root() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
+impl Default for MaildirStore {
+    fn default() -> Self {
+        Self {
+            root: MaildirFsPath::default(),
             maildirpp: false,
-            separator: ':',
-        };
-        assert_eq!(store.resolve(&MaildirPath::default()).as_str(), "/tmp/m");
-    }
-
-    #[test]
-    fn resolve_fs_nested() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: false,
-            separator: ':',
-        };
-        assert_eq!(
-            store.resolve(&MaildirPath::from("Foo/Bar")).as_str(),
-            "/tmp/m/Foo/Bar"
-        );
-    }
-
-    #[test]
-    fn resolve_maildirpp_flat_dotted() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: true,
-            separator: ':',
-        };
-        assert_eq!(
-            store.resolve(&MaildirPath::from("Foo/Bar")).as_str(),
-            "/tmp/m/.Foo.Bar"
-        );
-    }
-
-    #[test]
-    fn resolve_maildirpp_empty_is_root() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: true,
-            separator: ':',
-        };
-        assert_eq!(store.resolve(&MaildirPath::default()).as_str(), "/tmp/m");
-    }
-
-    #[test]
-    fn only_the_fs_layout_reserves_the_subdirectory_names() {
-        let mut store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: false,
-            separator: ':',
-        };
-
-        for path in ["cur", "new", "tmp", "Foo/cur", "new/Foo", "", "..", "Foo/."] {
-            assert!(!store.names_folder(&MaildirPath::from(path)), "{path}");
+            separator: SEPARATOR,
         }
-        for path in ["Foo", "Foo/Bar", "New", "current", "Foo/tmp2"] {
-            assert!(store.names_folder(&MaildirPath::from(path)), "{path}");
-        }
-
-        store.maildirpp = true;
-
-        for path in ["cur", "new", "tmp", "Foo/cur", "new/Foo"] {
-            assert!(store.names_folder(&MaildirPath::from(path)), "{path}");
-        }
-        for path in ["", "..", "Foo/."] {
-            assert!(!store.names_folder(&MaildirPath::from(path)), "{path}");
-        }
-    }
-
-    #[test]
-    fn a_store_off_the_colon_takes_no_backslash_in_a_folder_name() {
-        let mut store = MaildirStore::default();
-
-        for path in ["Foo\\cur", "..\\Foo", "Foo/Bar\\Baz"] {
-            assert!(store.names_folder(&MaildirPath::from(path)), "{path}");
-        }
-
-        store.separator = ';';
-
-        for path in ["Foo\\cur", "..\\Foo", "Foo/Bar\\Baz"] {
-            assert!(!store.names_folder(&MaildirPath::from(path)), "{path}");
-        }
-        assert!(store.names_folder(&MaildirPath::from("Foo/Bar")));
-    }
-
-    #[test]
-    fn the_root_and_the_folders_below_it_are_maildirs() {
-        for maildirpp in [false, true] {
-            let store = MaildirStore {
-                maildirpp,
-                ..Default::default()
-            };
-
-            for path in ["", "/", "Foo"] {
-                assert!(store.names_maildir(&MaildirPath::from(path)), "{path}");
-            }
-            for path in [".", "..", "Foo/.."] {
-                assert!(!store.names_maildir(&MaildirPath::from(path)), "{path}");
-            }
-        }
-    }
-
-    #[test]
-    fn relative_fs_round_trip() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: false,
-            separator: ':',
-        };
-        let logical = MaildirPath::from("Foo/Bar");
-        let fs = store.resolve(&logical);
-        assert_eq!(store.relative(&fs), Some(logical));
-    }
-
-    #[test]
-    fn relative_maildirpp_round_trip() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: true,
-            separator: ':',
-        };
-        let logical = MaildirPath::from("Foo/Bar");
-        let fs = store.resolve(&logical);
-        assert_eq!(store.relative(&fs), Some(logical));
-    }
-
-    #[test]
-    fn relative_outside_store_is_none() {
-        let store = MaildirStore {
-            root: MaildirFsPath::from("/tmp/m"),
-            maildirpp: false,
-            separator: ':',
-        };
-        assert_eq!(store.relative(&MaildirFsPath::from("/other/path")), None);
     }
 }

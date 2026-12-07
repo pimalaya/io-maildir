@@ -1,9 +1,11 @@
+//! # Entry read
+//!
 //! I/O-free coroutines reading the bodies of listed Maildir entries.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! let maildir = client.maildir_load("inbox").unwrap();
@@ -179,50 +181,4 @@ pub(crate) async fn entry_read<V: MaildirIo>(
     full.flags = MaildirFlags::with_keywords(&full.entry, &full.contents, table, header);
 
     Ok(full)
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::fs::{Fs, FsError};
-
-    use crate::{coroutine::script::*, entry::read::*};
-
-    const IO: Io<Fs> = Io::new();
-
-    fn entries() -> Vec<MaildirEntry> {
-        ["root/cur/1:2,S", "root/cur/2:2,S", "root/cur/3:2,S"]
-            .map(MaildirEntry::from_path)
-            .into()
-    }
-
-    #[test]
-    fn an_unreadable_entry_is_returned_and_the_rest_read() {
-        let maildir = Maildir::from_path("root");
-        let entries = entries();
-        let options = MaildirOptions::default();
-        let steps = [
-            Ask::file_read("root/cur/1:2,S").then(Reply::Bytes(b"a".into())),
-            Ask::file_read("root/cur/2:2,S").fail(FsError::PermissionDenied),
-            Ask::file_read("root/cur/3:2,S").then(Reply::Bytes(b"c".into())),
-        ];
-
-        let coroutine = maildir_entry_read_readable(IO, &maildir, &entries, &options);
-        let read = script(coroutine, &steps).unwrap();
-        assert_eq!(read.entries.len(), 2);
-        assert_eq!(read.unreadable.len(), 1);
-        assert_eq!(read.unreadable[0].error.path.as_str(), "root/cur/2:2,S");
-    }
-
-    #[test]
-    fn an_interruption_ends_the_reads() {
-        let maildir = Maildir::from_path("root");
-        let entries = entries();
-        let options = MaildirOptions::default();
-        let steps = [Ask::file_read("root/cur/1:2,S").fail(FsError::Interrupted)];
-
-        let coroutine = maildir_entry_read_readable(IO, &maildir, &entries, &options);
-        let err = script(coroutine, &steps).unwrap_err();
-        let MaildirEntryReadError::Fs(err) = err;
-        assert!(err.is_interrupted());
-    }
 }

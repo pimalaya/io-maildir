@@ -1,3 +1,5 @@
+//! # Entry headers
+//!
 //! RFC 5322 header helpers: extract keyword headers, strip arbitrary
 //! headers, inject a header after `Date:`.
 
@@ -256,85 +258,4 @@ fn uses_crlf(bytes: &[u8]) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::entry::headers::*;
-
-    #[test]
-    fn extract_x_keywords_comma_separated() {
-        let msg = b"From: a@b\r\nX-Keywords: Work, Personal,Urgent\r\n\r\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
-        assert_eq!(kws, vec!["Work", "Personal", "Urgent"]);
-    }
-
-    #[test]
-    fn extract_x_label_space_separated() {
-        let msg = b"X-Label: work personal urgent\n\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XLabel);
-        assert_eq!(kws, vec!["work", "personal", "urgent"]);
-    }
-
-    #[test]
-    fn extract_handles_line_folding() {
-        let msg = b"X-Keywords: Work,\r\n    Personal,\r\n\tUrgent\r\n\r\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
-        assert_eq!(kws, vec!["Work", "Personal", "Urgent"]);
-    }
-
-    #[test]
-    fn extract_missing_header() {
-        let msg = b"From: a@b\r\n\r\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
-        assert!(kws.is_empty());
-    }
-
-    #[test]
-    fn strip_removes_named_headers() {
-        let msg = b"From: a@b\r\nX-Mozilla-Status: 0001\r\nDate: now\r\n\r\nbody";
-        let out = strip_headers(msg, &["X-Mozilla-Status"]);
-        assert_eq!(out, b"From: a@b\r\nDate: now\r\n\r\nbody");
-    }
-
-    #[test]
-    fn strip_removes_folded_continuations() {
-        let msg = b"From: a@b\r\nX-Keywords: Work,\r\n    Personal\r\nDate: now\r\n\r\nbody";
-        let out = strip_headers(msg, &["X-Keywords"]);
-        assert_eq!(out, b"From: a@b\r\nDate: now\r\n\r\nbody");
-    }
-
-    #[test]
-    fn strip_case_insensitive() {
-        let msg = b"x-keywords: Work\r\n\r\nbody";
-        let out = strip_headers(msg, &["X-Keywords"]);
-        assert_eq!(out, b"\r\nbody");
-    }
-
-    #[test]
-    fn inject_after_date_header() {
-        let msg = b"From: a@b\r\nDate: now\r\nSubject: hi\r\n\r\nbody";
-        let out = inject_header(msg, "X-Keywords", "Work, Personal");
-        assert_eq!(
-            out,
-            b"From: a@b\r\nDate: now\r\nX-Keywords: Work, Personal\r\nSubject: hi\r\n\r\nbody"
-        );
-    }
-
-    #[test]
-    fn inject_without_date_prepends() {
-        let msg = b"From: a@b\r\nSubject: hi\r\n\r\nbody";
-        let out = inject_header(msg, "X-Keywords", "Work");
-        assert_eq!(
-            out,
-            b"X-Keywords: Work\r\nFrom: a@b\r\nSubject: hi\r\n\r\nbody"
-        );
-    }
-
-    #[test]
-    fn inject_lf_message_keeps_lf() {
-        let msg = b"Date: now\n\nbody";
-        let out = inject_header(msg, "X-Keywords", "Work");
-        assert_eq!(out, b"Date: now\nX-Keywords: Work\n\nbody");
-    }
 }

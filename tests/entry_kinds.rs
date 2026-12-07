@@ -1,9 +1,13 @@
+//! # Entry kinds
+//!
+//! Which directory entries a listing and a lookup take for messages.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     maildir::Maildir,
 };
 use tempfile::tempdir;

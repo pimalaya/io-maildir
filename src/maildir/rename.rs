@@ -1,9 +1,11 @@
+//! # Maildir rename
+//!
 //! I/O-free coroutine renaming a Maildir directory.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! client.maildir_rename("inbox", "archive").unwrap();
@@ -127,110 +129,4 @@ fn maildirpp_pairs(
     }
 
     Ok(pairs)
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::fs::{Fs, FsKind};
-
-    use crate::{coroutine::script::*, maildir::rename::*};
-
-    const IO: Io<Fs> = Io::new();
-
-    fn fs_store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: false,
-            separator: ':',
-        }
-    }
-
-    fn maildirpp_store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: true,
-            separator: ':',
-        }
-    }
-
-    /// The step reading the store root, holding the directories `names`.
-    fn root_read(names: &[&str]) -> Step {
-        let names: Vec<_> = names.iter().map(|name| (*name, FsKind::Dir)).collect();
-        Ask::dir_read("root").then(entries(&names))
-    }
-
-    fn rename_in(
-        store: &MaildirStore,
-        from: &str,
-        to: &str,
-        steps: &[Step],
-    ) -> Result<(), MaildirRenameError> {
-        let (from, to) = (MaildirPath::from(from), MaildirPath::from(to));
-        script(maildir_rename(IO, store, &from, &to), steps)
-    }
-
-    #[test]
-    fn fs_resolves_both_sides() {
-        let steps = [Ask::rename("root/Old", "root/New").done()];
-        rename_in(&fs_store(), "Old", "New", &steps).unwrap();
-    }
-
-    #[test]
-    fn maildirpp_flattens_both_sides() {
-        let steps = [
-            root_read(&[".Foo.Bar", ".Other"]),
-            Ask::rename("root/.Foo.Bar", "root/.Baz.Qux").done(),
-        ];
-        rename_in(&maildirpp_store(), "Foo/Bar", "Baz/Qux", &steps).unwrap();
-    }
-
-    #[test]
-    fn maildirpp_renames_the_children_along() {
-        let names = [
-            ".Lists.rust",
-            ".Lists.rust.Kaffee",
-            ".Lists.rust.Kaffee.Deep",
-            ".Lists.rustacean",
-            "cur",
-        ];
-        let steps = [
-            root_read(&names),
-            Ask::rename("root/.Lists.rust", "root/.Lists.go").done(),
-            Ask::rename("root/.Lists.rust.Kaffee", "root/.Lists.go.Kaffee").done(),
-            Ask::rename("root/.Lists.rust.Kaffee.Deep", "root/.Lists.go.Kaffee.Deep").done(),
-        ];
-        rename_in(&maildirpp_store(), "Lists/rust", "Lists/go", &steps).unwrap();
-    }
-
-    #[test]
-    fn maildirpp_refuses_a_child_landing_on_an_existing_folder() {
-        let steps = [root_read(&[".A", ".A.Kid", ".B.Kid"])];
-        let err = rename_in(&maildirpp_store(), "A", "B", &steps).unwrap_err();
-        assert!(
-            matches!(err, MaildirRenameError::TargetExists(path) if path.as_str() == "root/.B.Kid")
-        );
-    }
-
-    #[test]
-    fn the_root_and_paths_leaving_it_are_refused_on_either_side() {
-        for (from, to) in [(".", "New"), ("", "New"), ("Old", "."), ("Old", "../x")] {
-            for store in [fs_store(), maildirpp_store()] {
-                let err = rename_in(&store, from, to, &[]).unwrap_err();
-                assert!(matches!(err, MaildirRenameError::NotAFolder(_)), "{to}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_subdirectories_of_a_maildir_are_refused_in_the_fs_layout() {
-        for (from, to) in [("cur", "Kept"), ("Work/tmp", "Kept"), ("Work", "new")] {
-            let err = rename_in(&fs_store(), from, to, &[]).unwrap_err();
-            assert!(matches!(err, MaildirRenameError::NotAFolder(_)), "{to}");
-
-            let (from, to) = (MaildirPath::from(from), MaildirPath::from(to));
-            let run = tree(maildir_rename(IO, &maildirpp_store(), &from, &to), &[&[]]);
-            run.output.unwrap();
-            assert_eq!(run.asks[0], Ask::dir_read("root"));
-        }
-    }
 }

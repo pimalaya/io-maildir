@@ -1,9 +1,11 @@
+//! # Entry delete
+//!
 //! I/O-free coroutine removing a Maildir entry for good.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! let maildir = client.maildir_load("inbox").unwrap();
@@ -75,30 +77,4 @@ pub async fn maildir_entry_delete<V: MaildirIo>(
     io.file_remove(path.as_str()).await.map_err(at(&path))?;
     debug!("deleted entry");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::fs::{Fs, FsKind};
-
-    use crate::{coroutine::script::*, entry::delete::*};
-
-    const IO: Io<Fs> = Io::new();
-
-    #[test]
-    fn the_located_file_is_removed() {
-        let maildir = Maildir::from_path("root");
-        let tree = [("root/cur/abc:2,S", FsKind::File)];
-        let run = tree_of(&maildir, &tree);
-        run.unwrap();
-    }
-
-    fn tree_of(maildir: &Maildir, files: &[(&str, FsKind)]) -> Result<(), MaildirEntryDeleteError> {
-        let run = tree(maildir_entry_delete(IO, maildir, "abc"), &[files]);
-        assert_eq!(
-            run.asks.last(),
-            Some(&Ask::FileRemove("root/cur/abc:2,S".into()))
-        );
-        run.output
-    }
 }

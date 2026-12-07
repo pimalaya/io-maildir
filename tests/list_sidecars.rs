@@ -1,8 +1,12 @@
+//! # Listing sidecars
+//!
+//! A store listing skips the plain files beside its folders.
+
 #![cfg(feature = "std")]
 
 use std::fs;
 
-use io_maildir::client::{MaildirClient, MaildirClientStd};
+use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 use tempfile::tempdir;
 
 #[test]

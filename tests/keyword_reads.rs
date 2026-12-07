@@ -1,4 +1,4 @@
-//! Keyword resolution on read.
+//! # Keyword resolution on read
 //!
 //! Covers the client read paths (`entry_read`, `entry_read_many`,
 //! `entry_read_many_par`, `entry_get`) handing back an entry whose flags
@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, fs};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::MaildirFullEntry,
     entry::store::MaildirEntryStoreOutput,
     flag::{KeywordHeader, MaildirFlag, MaildirFlags},

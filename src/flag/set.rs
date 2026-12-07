@@ -1,10 +1,12 @@
+//! # Flags set
+//!
 //! I/O-free coroutine replacing the flags of a Maildir entry.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
 //! use io_maildir::{
-//!     client::{MaildirClient, MaildirClientStd},
+//!     client::{MaildirClient, std::MaildirClientStd},
 //!     flag::{MaildirFlag, MaildirFlags},
 //! };
 //!
@@ -120,91 +122,4 @@ pub async fn maildir_flags_set<V: MaildirIo>(
     flags_rename(io, maildir, id, replace, MaildirFlagsSetError::ForeignInfo).await?;
     debug!("set flags");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use io_free::fs::FsKind;
-
-    use crate::{
-        coroutine::script::*,
-        flag::{
-            MaildirFlag,
-            add::tests::{FILE, IO, maildir, renames},
-            set::*,
-        },
-    };
-
-    fn seen() -> MaildirFlags {
-        MaildirFlags::from_iter([MaildirFlag::Seen])
-    }
-
-    /// Replaces the flags of `id` by `flags` in a Maildir holding
-    /// `files`, telling the outcome and the requests asked.
-    fn set(
-        id: &str,
-        flags: MaildirFlags,
-        files: &[(&str, FsKind)],
-    ) -> (Result<(), MaildirFlagsSetError>, Vec<Ask>) {
-        let maildir = maildir();
-        let options = MaildirOptions::default();
-        let unique = unique();
-        let coroutine = maildir_flags_set(IO, &maildir, id, &flags, &options, &unique);
-        let run = tree(coroutine, &[files]);
-        (run.output, run.asks)
-    }
-
-    #[test]
-    fn cur_subdir_renames_with_the_new_flags() {
-        let (out, asks) = set("abc", seen(), &[("root/cur/abc:2,F", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks), [("root/cur/abc:2,F", "root/cur/abc:2,S")]);
-    }
-
-    #[test]
-    fn cur_subdir_replaces_the_letters_the_set_does_not_name() {
-        let mut flags = seen();
-        flags.extend_letters(['c']);
-        let (out, asks) = set("abc", flags, &[("root/cur/abc:2,FXab", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks)[0].1, "root/cur/abc:2,Sc");
-    }
-
-    #[test]
-    fn new_subdir_renames_into_cur() {
-        let (out, asks) = set("abc", seen(), &[("root/new/abc", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks), [("root/new/abc", "root/cur/abc:2,S")]);
-    }
-
-    #[test]
-    fn new_subdir_without_flags_returns_noop_ok() {
-        let (out, asks) = set("abc", MaildirFlags::default(), &[("root/new/abc", FILE)]);
-        out.unwrap();
-        assert!(renames(&asks).is_empty());
-    }
-
-    #[test]
-    fn flagged_new_entry_set_empty_clears_suffix_and_stays_new() {
-        let empty = MaildirFlags::default();
-        let (out, asks) = set("abc", empty, &[("root/new/abc:2,F", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks), [("root/new/abc:2,F", "root/new/abc")]);
-    }
-
-    #[test]
-    fn full_basename_uses_logical_id_once() {
-        let (out, asks) = set("abc:2,F", seen(), &[("root/cur/abc:2,F", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks)[0].1, "root/cur/abc:2,S");
-    }
-
-    #[test]
-    fn tmp_subdir_returns_noop_ok() {
-        let (out, asks) = set("abc", seen(), &[("root/tmp/abc", FILE)]);
-        out.unwrap();
-        assert!(renames(&asks).is_empty());
-    }
 }

@@ -1,9 +1,13 @@
+//! # Info separator
+//!
+//! A store reads and writes names with its own info separator.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},

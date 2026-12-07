@@ -1,3 +1,5 @@
+//! # Store an entry
+//!
 //! Example: store an entry in a Maildir synchronously.
 //!
 //! Run with:
@@ -7,7 +9,7 @@
 //! ```
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::store::MaildirEntryStoreOutput,
     flag::MaildirFlags,
     maildir::MaildirSubdir,

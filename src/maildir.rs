@@ -1,3 +1,5 @@
+//! # Maildir directories
+//!
 //! Maildir directory structure: the [`Maildir`] handle over a
 //! cur/new/tmp tree, the [`MaildirSubdir`] enum naming its three
 //! subdirectories and the [`MaildirError`] validation error.
@@ -22,6 +24,16 @@ use core::{
 use alloc::string::String;
 
 use crate::{entry::MaildirEntry, path::MaildirFsPath};
+
+/// Name of the `cur` subdirectory, holding entries already seen by a
+/// client.
+pub const CUR: &str = "cur";
+/// Name of the `new` subdirectory, holding freshly delivered entries.
+pub const NEW: &str = "new";
+/// Name of the `tmp` subdirectory, holding entries mid-delivery.
+pub const TMP: &str = "tmp";
+/// Default character between the id of an entry and its info section.
+pub const SEPARATOR: char = ':';
 
 /// Failure causes when validating a Maildir on disk.
 #[derive(Clone, Debug)]
@@ -50,16 +62,6 @@ impl fmt::Display for MaildirError {
 }
 
 impl Error for MaildirError {}
-
-/// Name of the `cur` subdirectory, holding entries already seen by a
-/// client.
-pub const CUR: &str = "cur";
-/// Name of the `new` subdirectory, holding freshly delivered entries.
-pub const NEW: &str = "new";
-/// Name of the `tmp` subdirectory, holding entries mid-delivery.
-pub const TMP: &str = "tmp";
-/// Default character between the id of an entry and its info section.
-pub const SEPARATOR: char = ':';
 
 /// One of the three Maildir subdirectories: cur, new, tmp.
 #[derive(Clone, Debug, Eq, PartialEq)]

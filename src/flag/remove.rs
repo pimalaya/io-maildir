@@ -1,10 +1,12 @@
+//! # Flags remove
+//!
 //! I/O-free coroutine removing flags from a Maildir entry.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
 //! use io_maildir::{
-//!     client::{MaildirClient, MaildirClientStd},
+//!     client::{MaildirClient, std::MaildirClientStd},
 //!     flag::{MaildirFlag, MaildirFlags},
 //! };
 //!
@@ -131,66 +133,4 @@ pub async fn maildir_flags_remove<V: MaildirIo>(
     .await?;
     debug!("removed flags");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use io_free::fs::FsKind;
-
-    use crate::{
-        coroutine::script::*,
-        flag::{
-            MaildirFlag,
-            add::tests::{FILE, IO, maildir, renames},
-            remove::*,
-        },
-    };
-
-    /// Removes `flags` from `id` in a Maildir holding `files`, telling
-    /// the outcome and the requests asked.
-    fn remove(
-        id: &str,
-        flags: MaildirFlags,
-        files: &[(&str, FsKind)],
-    ) -> (Result<(), MaildirFlagsRemoveError>, Vec<Ask>) {
-        let maildir = maildir();
-        let options = MaildirOptions::default();
-        let coroutine = maildir_flags_remove(IO, &maildir, id, &flags, &options);
-        let run = tree(coroutine, &[files]);
-        (run.output, run.asks)
-    }
-
-    fn flagged() -> MaildirFlags {
-        MaildirFlags::from_iter([MaildirFlag::Flagged])
-    }
-
-    #[test]
-    fn new_subdir_returns_noop_ok() {
-        let (out, asks) = remove("abc", MaildirFlags::default(), &[("root/new/abc", FILE)]);
-        out.unwrap();
-        assert!(renames(&asks).is_empty());
-    }
-
-    #[test]
-    fn flagged_new_entry_removing_last_flag_stays_new_with_plain_name() {
-        let (out, asks) = remove("abc", flagged(), &[("root/new/abc:2,F", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks), [("root/new/abc:2,F", "root/new/abc")]);
-    }
-
-    #[test]
-    fn flagged_new_entry_preserves_remaining_flags_in_cur() {
-        let (out, asks) = remove("abc", flagged(), &[("root/new/abc:2,FSx", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks)[0].1, "root/cur/abc:2,Sx");
-    }
-
-    #[test]
-    fn full_basename_uses_logical_id_once() {
-        let (out, asks) = remove("abc:2,F", flagged(), &[("root/cur/abc:2,F", FILE)]);
-        out.unwrap();
-        assert_eq!(renames(&asks)[0].1, "root/cur/abc:2,");
-    }
 }

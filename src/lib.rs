@@ -40,8 +40,8 @@
 //! mailbox name to an on-disk path under the fs or Maildir++ layout. The
 //! [`client`] module (`client` feature) carries the
 //! [`client::MaildirClient`] and [`client::MaildirClientAsync`] traits
-//! spanning every concept, and their blocking implementation
-//! `MaildirClientStd` (`std` feature).
+//! spanning every concept, their error in [`client::error`] and their
+//! blocking implementation in `client::std` (`std` feature).
 //!
 //! ## The coroutine contract
 //!

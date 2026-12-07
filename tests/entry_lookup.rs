@@ -1,9 +1,13 @@
+//! # Entry lookup
+//!
+//! An entry is found by its exact id, never by a prefix or a traversal.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::locate::MaildirEntryLocateOutput,
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},

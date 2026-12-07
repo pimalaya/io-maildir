@@ -1,4 +1,4 @@
-//! End-to-end Maildir test flow.
+//! # End-to-end Maildir test flow
 //!
 //! Drives the full [`MaildirClient`] surface against a freshly created
 //! tempdir. The test is autonomous: it provisions its own Maildirs and
@@ -33,7 +33,7 @@
 use std::path::Path;
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,

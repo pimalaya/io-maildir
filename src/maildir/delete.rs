@@ -1,9 +1,11 @@
+//! # Maildir delete
+//!
 //! I/O-free coroutine deleting a Maildir and all its contents.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! client.maildir_delete("inbox").unwrap();
@@ -96,76 +98,4 @@ pub async fn maildir_delete<V: MaildirIo>(
 
     debug!("deleted maildir");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use io_free::fs::{Fs, FsKind};
-
-    use crate::{coroutine::script::*, maildir::delete::*, path::MaildirFsPath};
-
-    const IO: Io<Fs> = Io::new();
-
-    fn fs_store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: false,
-            separator: ':',
-        }
-    }
-
-    fn maildirpp_store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: true,
-            separator: ':',
-        }
-    }
-
-    #[test]
-    fn fs_removes_resolved_path() {
-        let name = MaildirPath::from("inbox");
-        let steps = [Ask::dir_remove("root/inbox").done()];
-        script(maildir_delete(IO, &fs_store(), &name), &steps).unwrap();
-    }
-
-    #[test]
-    fn maildirpp_removes_dotted_flat_path() {
-        let name = MaildirPath::from("Foo/Bar");
-        let names = [".Foo.Bar", ".Foo.Bar.Kid", ".Foo.Barn", ".Foo"];
-        let names: Vec<_> = names.into_iter().map(|name| (name, FsKind::Dir)).collect();
-        let steps = [
-            Ask::dir_read("root").then(entries(&names)),
-            Ask::dir_remove("root/.Foo.Bar").done(),
-            Ask::dir_remove("root/.Foo.Bar.Kid").done(),
-        ];
-
-        script(maildir_delete(IO, &maildirpp_store(), &name), &steps).unwrap();
-    }
-
-    #[test]
-    fn the_root_and_paths_leaving_it_are_refused() {
-        for name in ["", ".", "./", "..", "Foo/.."] {
-            for store in [fs_store(), maildirpp_store()] {
-                let name = MaildirPath::from(name);
-                let err = script(maildir_delete(IO, &store, &name), &[]).unwrap_err();
-                assert!(matches!(err, MaildirDeleteError::NotAFolder(_)), "{name}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_subdirectories_of_a_maildir_are_refused_in_the_fs_layout() {
-        for name in ["cur", "new", "tmp", "Work/new", "tmp/Work"] {
-            let name = MaildirPath::from(name);
-            let err = script(maildir_delete(IO, &fs_store(), &name), &[]).unwrap_err();
-            assert!(matches!(err, MaildirDeleteError::NotAFolder(_)), "{name}");
-
-            let run = tree(maildir_delete(IO, &maildirpp_store(), &name), &[&[]]);
-            run.output.unwrap();
-            assert_eq!(run.asks[0], Ask::dir_read("root"), "{name}");
-        }
-    }
 }

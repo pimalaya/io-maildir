@@ -1,9 +1,11 @@
+//! # Maildir load
+//!
 //! I/O-free coroutine opening an existing Maildir of a store.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! let maildir = client.maildir_load("inbox").unwrap();
@@ -109,61 +111,4 @@ pub async fn maildir_load<V: MaildirIo>(
     maildir.separator = store.separator;
 
     Ok(maildir)
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::fs::Fs;
-
-    use crate::{coroutine::script::*, maildir::load::*};
-
-    const IO: Io<Fs> = Io::new();
-
-    fn store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: false,
-            separator: ';',
-        }
-    }
-
-    #[test]
-    fn a_maildir_loads_with_the_separator_of_its_store() {
-        let files = [
-            ("root/A/cur", FsKind::Dir),
-            ("root/A/new", FsKind::Dir),
-            ("root/A/tmp", FsKind::Dir),
-        ];
-        let name = MaildirPath::from("A");
-
-        let run = tree(maildir_load(IO, &store(), &name), &[&files]);
-        let maildir = run.output.unwrap();
-        assert_eq!(maildir.path().as_str(), "root/A");
-        assert_eq!(maildir.separator, ';');
-    }
-
-    #[test]
-    fn a_subdirectory_that_cannot_be_searched_is_no_missing_one() {
-        let name = MaildirPath::from("A");
-        let steps = [
-            Ask::meta("root/A").then(Reply::Kind(FsKind::Dir)),
-            Ask::meta("root/A/cur").fail(FsError::PermissionDenied),
-        ];
-
-        let err = script(maildir_load(IO, &store(), &name), &steps).unwrap_err();
-        let MaildirLoadError::Fs(err) = err else {
-            panic!("expected a filesystem error, got {err:?}");
-        };
-        assert_eq!(err.path.as_str(), "root/A/cur");
-
-        let steps = [
-            Ask::meta("root/A").then(Reply::Kind(FsKind::Dir)),
-            Ask::meta("root/A/cur").fail(FsError::NotFound),
-        ];
-        let err = script(maildir_load(IO, &store(), &name), &steps).unwrap_err();
-        assert!(
-            matches!(err, MaildirLoadError::MissingSubdir(CUR, _)),
-            "{err}"
-        );
-    }
 }

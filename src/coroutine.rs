@@ -18,9 +18,6 @@
 //! (a missing subdirectory listing nothing, a missing keyword file naming
 //! no keyword). [`FsError::Interrupted`] always ends it at once.
 
-#[cfg(test)]
-pub(crate) mod script;
-
 use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
@@ -37,6 +34,44 @@ use io_free::{
 use log::warn;
 
 use crate::path::MaildirFsPath;
+
+/// A filesystem request failed on a path.
+///
+/// Its source is [`Self::err`], whose own source is the host's error when
+/// it gave one.
+#[derive(Clone, Debug)]
+pub struct MaildirFsError {
+    /// The path the request named, its first one for a rename or a copy.
+    pub path: MaildirFsPath,
+    /// Why the request failed.
+    pub err: FsError,
+}
+
+impl MaildirFsError {
+    /// Builds the error of a request on `path`.
+    pub fn new(path: impl Into<MaildirFsPath>, err: FsError) -> Self {
+        let path = path.into();
+        Self { path, err }
+    }
+
+    /// Whether the host interrupted the request: the coroutine stopped at
+    /// once and left its work where it was.
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self.err, FsError::Interrupted)
+    }
+}
+
+impl fmt::Display for MaildirFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Maildir filesystem request on {} failed", self.path)
+    }
+}
+
+impl Error for MaildirFsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.err)
+    }
+}
 
 /// What every Maildir coroutine asks: io-free's filesystem requests but
 /// the ranged reads and writes and the truncation.
@@ -70,44 +105,6 @@ impl<V> MaildirIo for V where
         + Yields<FsFileCopy>
         + Yields<FsFileSync>
 {
-}
-
-/// A filesystem request failed on a path.
-///
-/// Its source is [`Self::err`], whose own source is the host's error when
-/// it gave one.
-#[derive(Clone, Debug)]
-pub struct MaildirFsError {
-    /// The path the request named, its first one for a rename or a copy.
-    pub path: MaildirFsPath,
-    /// Why the request failed.
-    pub err: FsError,
-}
-
-impl fmt::Display for MaildirFsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Maildir filesystem request on {} failed", self.path)
-    }
-}
-
-impl Error for MaildirFsError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.err)
-    }
-}
-
-impl MaildirFsError {
-    /// Builds the error of a request on `path`.
-    pub fn new(path: impl Into<MaildirFsPath>, err: FsError) -> Self {
-        let path = path.into();
-        Self { path, err }
-    }
-
-    /// Whether the host interrupted the request: the coroutine stopped at
-    /// once and left its work where it was.
-    pub fn is_interrupted(&self) -> bool {
-        matches!(self.err, FsError::Interrupted)
-    }
 }
 
 /// The error of a request on `path`, for `map_err`.

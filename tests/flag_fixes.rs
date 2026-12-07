@@ -1,4 +1,4 @@
-//! Flag regression tests.
+//! # Flag regression tests
 //!
 //! Covers the new to cur transition a flag write owes an entry that is
 //! still in the new subdirectory, where a Maildir name has no info
@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},

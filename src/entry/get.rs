@@ -1,9 +1,11 @@
+//! # Entry get
+//!
 //! I/O-free coroutine fetching a Maildir entry by its ID.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! let maildir = client.maildir_load("inbox").unwrap();

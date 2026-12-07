@@ -1,10 +1,14 @@
+//! # Skipped syncs
+//!
+//! What the client does when told to skip the flushes.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_free::{fs::Fs, io::Io};
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     coroutine::MaildirFsError,
     entry::store::MaildirEntryStoreOutput,
     flag::MaildirFlags,

@@ -1,3 +1,5 @@
+//! # Maildir entries
+//!
 //! Maildir entries: the [`MaildirEntry`] lightweight handle, the
 //! [`MaildirFullEntry`] body-carrying entry and the [`MaildirUnique`]
 //! inputs a delivered entry is named after.
@@ -250,19 +252,5 @@ impl From<MaildirFsPath> for MaildirEntry {
 impl From<MaildirEntry> for MaildirFsPath {
     fn from(entry: MaildirEntry) -> Self {
         entry.path
-    }
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use crate::entry::MaildirUnique;
-
-    #[test]
-    fn two_draws_never_share_a_counter() {
-        let first = MaildirUnique::draw();
-        let second = MaildirUnique::draw();
-
-        assert_ne!(first.counter, second.counter);
-        assert_eq!(first.pid, second.pid);
     }
 }

@@ -1,10 +1,14 @@
+//! # Delivery guards
+//!
+//! A delivery never replaces an entry nor leaves a temporary file behind.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path, time::Duration};
 
 use io_free::fs::FsError;
 use io_maildir::{
-    client::{MaildirClient, MaildirClientError, MaildirClientStd},
+    client::{MaildirClient, error::MaildirClientError, std::MaildirClientStd},
     coroutine::MaildirFsError,
     entry::{
         MaildirUnique, copy::MaildirEntryCopyError, r#move::MaildirEntryMoveError,

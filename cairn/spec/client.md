@@ -20,7 +20,7 @@ Every Maildir operation SHALL be an `async fn` over io-free, bounded by `Maildir
 
 ### Requirement: The client traits carry every operation
 
-`MaildirClient` and `MaildirClientAsync` SHALL carry every operation as a default method running one coroutine over io-free's `Fs` vocabulary through `run`, with the store `store` gives and the options `options` gives (none by default), drawing the inputs of a unique name through `unique` only for the operations that may write a file of their own. Both traits and `MaildirClientError` SHALL build with the `client` feature alone, without `std`. `MaildirClientStd`, under `std`, SHALL answer every request with pimalaya-stream's `FsHost` and draw the inputs with `MaildirUnique::draw`.
+`MaildirClient` and `MaildirClientAsync` SHALL carry every operation as a default method running one coroutine over io-free's `Fs` vocabulary through `run`, with the store `store` gives and the options `options` gives (none by default), drawing the inputs of a unique name through `unique` only for the operations that may write a file of their own. Both traits and `MaildirClientError` SHALL build with the `client` feature alone, without `std`. `MaildirClientStd`, under `std`, SHALL answer every request with pimalaya-stream's `FsHost` and draw the inputs with `MaildirUnique::draw`. The traits SHALL live in `client`, their error in `client::error` and the blocking client in `client::std`, with no re-export.
 
 #### Scenario: A client of its own
 

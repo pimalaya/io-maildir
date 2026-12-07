@@ -1,10 +1,12 @@
+//! # Dovecot keywords load
+//!
 //! I/O-free coroutine reading the `dovecot-keywords` slot table at the
 //! root of a Maildir. Returns an empty table when the file is absent.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! let maildir = client.maildir_load("inbox").unwrap();
@@ -76,37 +78,4 @@ pub async fn maildir_dovecot_load<V: MaildirIo>(
     debug!("loaded {} dovecot keywords", table.len());
 
     Ok(table)
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::fs::FsKind;
-
-    use crate::{coroutine::script::*, dovecot::load::*};
-
-    const IO: Io<io_free::fs::Fs> = Io::new();
-
-    fn maildir() -> Maildir {
-        Maildir::from_path("root")
-    }
-
-    #[test]
-    fn missing_file_returns_empty_table() {
-        let maildir = maildir();
-        let steps = [Ask::meta("root/dovecot-keywords").fail(io_free::fs::FsError::NotFound)];
-        let table = script(maildir_dovecot_load(IO, &maildir), &steps).unwrap();
-        assert!(table.is_empty());
-    }
-
-    #[test]
-    fn present_file_returns_parsed_table() {
-        let maildir = maildir();
-        let steps = [
-            Ask::meta("root/dovecot-keywords").then(Reply::Kind(FsKind::File)),
-            Ask::file_read("root/dovecot-keywords")
-                .then(Reply::Bytes(b"0 Project\n1 Work\n".into())),
-        ];
-        let table = script(maildir_dovecot_load(IO, &maildir), &steps).unwrap();
-        assert_eq!(table.len(), 2);
-    }
 }

@@ -1,3 +1,5 @@
+//! # Entry move
+//!
 //! I/O-free coroutine moving a Maildir entry to another Maildir.
 //!
 //! Moving relocates the entry into `target` under a freshly minted
@@ -11,10 +13,10 @@
 //!
 //! [`maildir_entry_store`]: crate::entry::store::maildir_entry_store
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, MaildirClientStd};
+//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
 //!
 //! let mut client = MaildirClientStd::new("/path/to/root");
 //! let source = client.maildir_load("inbox").unwrap();
@@ -154,74 +156,4 @@ pub async fn maildir_entry_move<V: MaildirIo>(
 
     debug!("moved entry");
     Ok(id)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use io_free::fs::{Fs, FsError, FsKind};
-
-    use crate::{coroutine::script::*, entry::r#move::*};
-
-    const IO: Io<Fs> = Io::new();
-
-    fn source() -> Maildir {
-        Maildir::from_path("root/src")
-    }
-
-    fn target() -> Maildir {
-        Maildir::from_path("root/dst")
-    }
-
-    #[test]
-    fn cur_move_mints_fresh_id_and_preserves_flags() {
-        let id = "1700000000.abc.host,U=999";
-        let path = "root/src/cur/1700000000.abc.host,U=999:2,FS";
-        let final_path = "root/dst/cur/1.#4M2P3.host:2,FS";
-        let probes =
-            ["new", "tmp", "cur"].map(|subdir| Ask::meta(&format!("root/src/{subdir}/{id}")));
-        let mut steps: Vec<Step> = probes.map(|ask| ask.fail(FsError::NotFound)).into();
-        steps.extend([
-            Ask::dir_read("root/src/new").then(entries(&[])),
-            Ask::dir_read("root/src/cur").then(entries(&[(&path[13..], FsKind::File)])),
-            Ask::meta(final_path).fail(FsError::NotFound),
-            Ask::rename(path, final_path).done(),
-            Ask::dir_sync("root/dst/cur").done(),
-            Ask::dir_sync("root/src/cur").done(),
-        ]);
-
-        let (source, target) = (source(), target());
-        let options = MaildirOptions::default();
-        let unique = unique();
-        let coroutine = maildir_entry_move(IO, id, &source, &target, None, &options, &unique);
-
-        let id = script(coroutine, &steps).unwrap();
-        assert_eq!(id, "1.#4M2P3.host");
-    }
-
-    #[test]
-    fn a_name_taken_in_the_target_fails_the_move_before_the_rename() {
-        let path = "root/src/cur/abc:2,S";
-        let final_path = "root/dst/cur/1.#4M2P3.host:2,S";
-        let probes =
-            ["new", "tmp", "cur"].map(|subdir| Ask::meta(&format!("root/src/{subdir}/abc")));
-        let mut steps: Vec<Step> = probes.map(|ask| ask.fail(FsError::NotFound)).into();
-        steps.extend([
-            Ask::dir_read("root/src/new").then(entries(&[])),
-            Ask::dir_read("root/src/cur").then(entries(&[(&path[13..], FsKind::File)])),
-            Ask::meta(final_path).then(Reply::Kind(FsKind::File)),
-        ]);
-
-        let (source, target) = (source(), target());
-        let options = MaildirOptions::default();
-        let unique = unique();
-        let coroutine = maildir_entry_move(IO, "abc", &source, &target, None, &options, &unique);
-
-        let MaildirEntryMoveError::Fs(err) = script(coroutine, &steps).unwrap_err() else {
-            panic!("expected a filesystem error");
-        };
-        assert!(matches!(err.err, FsError::AlreadyExists), "{err:?}");
-        assert_eq!(err.path.as_str(), final_path);
-    }
 }

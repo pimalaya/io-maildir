@@ -1,4 +1,4 @@
-//! Keyword regression tests.
+//! # Keyword regression tests
 //!
 //! Covers the dovecot slot letters that flag operations used to drop,
 //! and the header round-trip of a keyword containing the active
@@ -9,7 +9,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     entry::{MaildirEntry, headers::extract_keywords_header},
     entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{KeywordHeader, MaildirFlag, MaildirFlags},

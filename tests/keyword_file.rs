@@ -1,9 +1,13 @@
+//! # Keyword file
+//!
+//! How the dovecot-keywords file is read and rewritten on a real disk.
+
 #![cfg(feature = "std")]
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
 };

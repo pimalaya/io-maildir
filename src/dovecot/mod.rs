@@ -1,3 +1,5 @@
+//! # Dovecot keywords
+//!
 //! Dovecot-keywords sidecar: I/O-free load/store coroutines plus
 //! pure parser/serialiser helpers under [`utils`].
 //!

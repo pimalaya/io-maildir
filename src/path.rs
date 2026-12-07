@@ -1,3 +1,5 @@
+//! # Maildir paths
+//!
 //! Two path flavours used across the crate: literal filesystem paths
 //! ([`MaildirFsPath`]) and logical mailbox-hierarchy paths ([`MaildirPath`]).
 //! A [`crate::store::MaildirStore`] translates between them under its
@@ -217,91 +219,5 @@ impl From<&str> for MaildirPath {
 impl AsRef<str> for MaildirPath {
     fn as_ref(&self) -> &str {
         &self.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::path::{MaildirFsPath, MaildirPath};
-
-    #[test]
-    fn maildir_path_components_skips_empties() {
-        let p = MaildirPath::from("/Foo//Bar/");
-        let parts: Vec<&str> = p.components().collect();
-        assert_eq!(parts, ["Foo", "Bar"]);
-    }
-
-    #[test]
-    fn maildir_path_empty_is_root() {
-        assert!(MaildirPath::default().is_empty());
-        assert!(MaildirPath::from("").is_empty());
-        assert!(!MaildirPath::from("Foo").is_empty());
-    }
-
-    #[test]
-    fn only_a_path_below_the_root_names_a_folder() {
-        assert!(MaildirPath::from("Foo").names_folder());
-        assert!(MaildirPath::from("Foo/Bar/").names_folder());
-
-        for path in ["", "/", ".", "./", "..", "Foo/..", "./Foo", "a/../.."] {
-            assert!(!MaildirPath::from(path).names_folder(), "{path}");
-        }
-    }
-
-    #[test]
-    fn join_inserts_separator() {
-        let p = MaildirFsPath::new("a");
-        assert_eq!(p.join("b").as_str(), "a/b");
-    }
-
-    #[test]
-    fn join_on_empty_skips_separator() {
-        let p = MaildirFsPath::default();
-        assert_eq!(p.join("a").as_str(), "a");
-    }
-
-    #[test]
-    fn join_normalises_trailing_separator() {
-        let p = MaildirFsPath::new("a/");
-        assert_eq!(p.join("b").as_str(), "a/b");
-    }
-
-    #[test]
-    fn file_name_returns_last_segment() {
-        assert_eq!(MaildirFsPath::new("a/b/c").file_name(), Some("c"));
-        assert_eq!(MaildirFsPath::new("c").file_name(), Some("c"));
-        assert_eq!(MaildirFsPath::default().file_name(), None);
-        assert_eq!(MaildirFsPath::new("a/").file_name(), None);
-    }
-
-    #[test]
-    fn parent_returns_path_without_last_segment() {
-        assert_eq!(MaildirFsPath::new("a/b/c").parent(), Some("a/b"));
-        assert_eq!(MaildirFsPath::new("a").parent(), None);
-    }
-
-    #[test]
-    fn with_file_name_replaces_last_segment() {
-        let p = MaildirFsPath::new("a/b/c");
-        assert_eq!(p.with_file_name("d").as_str(), "a/b/d");
-
-        let p = MaildirFsPath::new("a");
-        assert_eq!(p.with_file_name("z").as_str(), "z");
-    }
-
-    #[test]
-    fn strip_prefix_removes_leading_separator() {
-        let p = MaildirFsPath::new("root/sub/leaf");
-        let root = MaildirFsPath::new("root");
-        assert_eq!(p.strip_prefix(&root), Some("sub/leaf"));
-    }
-
-    #[test]
-    fn components_skips_empties() {
-        let p = MaildirFsPath::new("/a//b/");
-        let parts: Vec<&str> = p.components().collect();
-        assert_eq!(parts, ["a", "b"]);
     }
 }

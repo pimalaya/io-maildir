@@ -1,3 +1,5 @@
+//! # Maildir options
+//!
 //! What a caller sets once for every operation on its store: where custom
 //! keywords are kept, and which headers a read strips.
 

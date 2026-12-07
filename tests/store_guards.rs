@@ -1,9 +1,13 @@
+//! # Store guards
+//!
+//! The root, the links and the unreadable entries of a store on a real disk.
+
 #![cfg(feature = "std")]
 
 use std::{error::Error, fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, MaildirClientStd},
+    client::{MaildirClient, std::MaildirClientStd},
     flag::{MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,
 };

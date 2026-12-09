@@ -2,16 +2,21 @@
 //!
 //! The root, the links and the unreadable entries of a store on a real disk.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "std"))]
+
+mod on_disk;
 
 use std::{error::Error, fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, std::MaildirClientStd},
+    client::MaildirRun,
+    entry::MaildirUnique,
     flag::{MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,
 };
 use tempfile::tempdir;
+
+use crate::on_disk::OnDisk;
 
 fn maildir_at(path: &Path) {
     for subdir in ["cur", "new", "tmp"] {
@@ -33,19 +38,19 @@ fn chain(err: &dyn Error) -> String {
     chain
 }
 
-fn client(root: &Path) -> MaildirClientStd {
-    MaildirClientStd::new(root.to_string_lossy().into_owned())
+fn disk(root: &Path) -> OnDisk {
+    OnDisk::new(root.to_string_lossy().into_owned())
 }
 
-fn names(client: &mut MaildirClientStd) -> Vec<String> {
-    client
-        .maildir_list()
+fn names(disk: &mut OnDisk) -> Vec<String> {
+    disk.app
+        .maildir_list(&disk.session)
         .unwrap()
         .maildirs
         .iter()
         .map(|maildir| {
             let path = maildir.path().as_str();
-            let root = client.store.root.as_str();
+            let root = disk.session.store.root.as_str();
             path.strip_prefix(root)
                 .unwrap()
                 .trim_start_matches('/')
@@ -64,12 +69,20 @@ fn deleting_or_renaming_the_root_leaves_the_store_whole() {
         maildir_at(&root.join(".Sent"));
         fs::write(root.join("cur/1.host:2,S"), b"Subject: a\r\n\r\n").unwrap();
 
-        let mut client = client(&root);
-        client.store.maildirpp = maildirpp;
+        let mut disk = disk(&root);
+        disk.session.store.maildirpp = maildirpp;
 
         for name in ["", ".", "./", "Work/.."] {
-            assert!(client.maildir_delete(name).is_err(), "{name}");
-            assert!(client.maildir_rename(name, "Moved").is_err(), "{name}");
+            assert!(
+                disk.app.maildir_delete(&disk.session, name).is_err(),
+                "{name}"
+            );
+            assert!(
+                disk.app
+                    .maildir_rename(&disk.session, name, "Moved")
+                    .is_err(),
+                "{name}"
+            );
         }
 
         assert!(root.join("cur/1.host:2,S").is_file());
@@ -93,13 +106,16 @@ fn a_copy_names_its_keywords_through_the_target_table() {
     fs::write(root.join("B/dovecot-keywords"), "0 $Junk\n").unwrap();
     fs::write(root.join("A/cur/1.host:2,FSac"), b"Subject: a\r\n\r\n").unwrap();
 
-    let mut client = client(root);
-    client.options.dovecot_keywords = true;
-    let a = client.maildir_load("A").unwrap();
-    let b = client.maildir_load("B").unwrap();
+    let mut disk = disk(root);
+    disk.session.options.dovecot_keywords = true;
+    let a = disk.app.maildir_load(&disk.session, "A").unwrap();
+    let b = disk.app.maildir_load(&disk.session, "B").unwrap();
 
-    let id = client.entry_copy("1.host", &a, &b, None).unwrap();
-    let copy = client.entry_get(&b, &id).unwrap();
+    let id = disk
+        .app
+        .maildir_entry_copy(&disk.session, "1.host", &a, &b, None, MaildirUnique::draw())
+        .unwrap();
+    let copy = disk.app.maildir_entry_get(&disk.session, &b, &id).unwrap();
     let mut flags: Vec<MaildirFlag> = copy.flags().iter().cloned().collect();
     flags.sort();
     let expected = [
@@ -110,8 +126,11 @@ fn a_copy_names_its_keywords_through_the_target_table() {
     ];
     assert_eq!(flags, expected);
 
-    let id = client.entry_move("1.host", &a, &b, None).unwrap();
-    let moved = client.entry_get(&b, &id).unwrap();
+    let id = disk
+        .app
+        .maildir_entry_move(&disk.session, "1.host", &a, &b, None, MaildirUnique::draw())
+        .unwrap();
+    let moved = disk.app.maildir_entry_get(&disk.session, &b, &id).unwrap();
     assert_eq!(moved.flags(), copy.flags());
 
     let table = fs::read_to_string(root.join("B/dovecot-keywords")).unwrap();
@@ -130,12 +149,20 @@ fn a_copy_without_dovecot_keywords_keeps_the_letters() {
     maildir_at(&root.join("B"));
     fs::write(root.join("A/cur/1.host:2,Sa"), b"Subject: a\r\n\r\n").unwrap();
 
-    let mut client = client(root);
-    let a = client.maildir_load("A").unwrap();
-    let b = client.maildir_load("B").unwrap();
+    let mut disk = disk(root);
+    let a = disk.app.maildir_load(&disk.session, "A").unwrap();
+    let b = disk.app.maildir_load(&disk.session, "B").unwrap();
 
-    let id = client
-        .entry_copy("1.host", &a, &b, Some(MaildirSubdir::Cur))
+    let id = disk
+        .app
+        .maildir_entry_copy(
+            &disk.session,
+            "1.host",
+            &a,
+            &b,
+            Some(MaildirSubdir::Cur),
+            MaildirUnique::draw(),
+        )
         .unwrap();
     assert!(root.join(format!("B/cur/{id}:2,Sa")).is_file());
 }
@@ -149,9 +176,15 @@ fn a_symlink_back_to_an_ancestor_lists_nothing_twice() {
     std::os::unix::fs::symlink(&root, root.join("Loop")).unwrap();
     std::os::unix::fs::symlink(root.join("Work"), root.join("Work/Again")).unwrap();
 
-    let mut client = client(&root);
-    assert_eq!(names(&mut client), ["Work"]);
-    assert!(client.maildir_list().unwrap().unreadable.is_empty());
+    let mut disk = disk(&root);
+    assert_eq!(names(&mut disk), ["Work"]);
+    assert!(
+        disk.app
+            .maildir_list(&disk.session)
+            .unwrap()
+            .unreadable
+            .is_empty()
+    );
 }
 
 #[cfg(unix)]
@@ -174,11 +207,24 @@ fn an_unreadable_entry_among_three_is_returned_with_its_error() {
         return;
     }
 
-    let mut client = client(root);
-    let a = client.maildir_load("A").unwrap();
-    let entries: Vec<_> = client.entry_list(&a).unwrap().into_iter().collect();
-    let read = client.entry_read_readable(&a, &entries).unwrap();
-    let err = chain(&client.entry_read_many(&a, &entries).unwrap_err());
+    let mut disk = disk(root);
+    let a = disk.app.maildir_load(&disk.session, "A").unwrap();
+    let entries: Vec<_> = disk
+        .app
+        .maildir_entry_list(&a)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let read = disk
+        .app
+        .maildir_entry_read_readable(&disk.session, &a, &entries)
+        .unwrap();
+    let err = chain(
+        &disk
+            .app
+            .maildir_entry_read_many(&disk.session, &a, &entries)
+            .unwrap_err(),
+    );
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -215,7 +261,8 @@ fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
         return;
     }
 
-    let listing = client(root).maildir_list().unwrap();
+    let mut disk = disk(root);
+    let listing = disk.app.maildir_list(&disk.session).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     let maildirs: Vec<_> = listing
@@ -242,14 +289,24 @@ fn a_flag_write_keeps_an_experimental_info_section() {
     let name = "1.host:1,experimental";
     fs::write(root.join("cur").join(name), b"Subject: a\r\n\r\n").unwrap();
 
-    let mut client = client(root);
-    let maildir = client.maildir_load("").unwrap();
+    let mut disk = disk(root);
+    let maildir = disk.app.maildir_load(&disk.session, "").unwrap();
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
 
-    assert!(client.flags_add(&maildir, "1.host", &seen).is_err());
     assert!(
-        client
-            .entry_get(&maildir, "1.host")
+        disk.app
+            .maildir_flags_add(
+                &disk.session,
+                &maildir,
+                "1.host",
+                &seen,
+                MaildirUnique::draw()
+            )
+            .is_err()
+    );
+    assert!(
+        disk.app
+            .maildir_entry_get(&disk.session, &maildir, "1.host")
             .unwrap()
             .flags()
             .is_empty()
@@ -274,7 +331,8 @@ fn loading_an_unsearchable_folder_names_the_permission_error() {
         return;
     }
 
-    let err = chain(&client(root).maildir_load("Locked").unwrap_err());
+    let mut disk = disk(root);
+    let err = chain(&disk.app.maildir_load(&disk.session, "Locked").unwrap_err());
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(err.contains("Locked/cur"), "{err}");
@@ -292,15 +350,21 @@ fn a_maildirpp_rename_or_delete_takes_the_children_along() {
     maildir_at(&root.join(".Lists.rustacean"));
     maildir_at(&root.join(".Taken.Kaffee"));
 
-    let mut client = client(root);
-    client.store.maildirpp = true;
+    let mut disk = disk(root);
+    disk.session.store.maildirpp = true;
 
-    assert!(client.maildir_rename("Lists/rust", "Taken").is_err());
+    assert!(
+        disk.app
+            .maildir_rename(&disk.session, "Lists/rust", "Taken")
+            .is_err()
+    );
     assert!(root.join(".Lists.rust/cur").is_dir());
 
-    client.maildir_rename("Lists/rust", "Lists/go").unwrap();
+    disk.app
+        .maildir_rename(&disk.session, "Lists/rust", "Lists/go")
+        .unwrap();
     assert_eq!(
-        names(&mut client),
+        names(&mut disk),
         [
             "",
             ".Lists.go",
@@ -310,9 +374,6 @@ fn a_maildirpp_rename_or_delete_takes_the_children_along() {
         ]
     );
 
-    client.maildir_delete("Lists/go").unwrap();
-    assert_eq!(
-        names(&mut client),
-        ["", ".Lists.rustacean", ".Taken.Kaffee"]
-    );
+    disk.app.maildir_delete(&disk.session, "Lists/go").unwrap();
+    assert_eq!(names(&mut disk), ["", ".Lists.rustacean", ".Taken.Kaffee"]);
 }

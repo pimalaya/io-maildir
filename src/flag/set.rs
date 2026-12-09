@@ -5,17 +5,29 @@
 //! ## Example
 //!
 //! ```rust,no_run
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
 //! use io_maildir::{
-//!     client::{MaildirClient, std::MaildirClientStd},
+//!     client::{MaildirRun, MaildirSession},
+//!     entry::MaildirUnique,
 //!     flag::{MaildirFlag, MaildirFlags},
 //! };
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! let maildir = client.maildir_load("inbox").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
 //!
 //! let flags = [MaildirFlag::Seen, MaildirFlag::Flagged];
 //! let flags = MaildirFlags::from_iter(flags);
-//! client.flags_set(&maildir, "1700000000.1.M0P1.host", &flags).unwrap();
+//! let id = "1700000000.1.M0P1.host";
+//! let unique = MaildirUnique::draw();
+//! app.maildir_flags_set(&session, &maildir, id, &flags, unique)
+//!     .unwrap();
+//! # }
 //! ```
 
 use core::{error::Error, fmt};

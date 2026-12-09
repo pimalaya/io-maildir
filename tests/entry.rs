@@ -27,7 +27,7 @@ mod copy {
     use alloc::vec::Vec;
 
     use io_free::{
-        fs::{Fs, FsError, FsKind},
+        fs::{Fs, FsError, path::FsKind},
         io::Io,
     };
     use io_maildir::{entry::copy::*, maildir::Maildir, options::MaildirOptions};
@@ -240,7 +240,7 @@ mod copy {
 
 mod delete {
     use io_free::{
-        fs::{Fs, FsKind},
+        fs::{Fs, path::FsKind},
         io::Io,
     };
     use io_maildir::{entry::delete::*, maildir::Maildir};
@@ -355,7 +355,7 @@ mod list {
     };
 
     use io_free::{
-        fs::{Fs, FsDirEntry, FsKind},
+        fs::{Fs, dir::FsDirEntry, path::FsKind},
         io::Io,
     };
     use io_maildir::{
@@ -450,7 +450,7 @@ mod locate {
     use alloc::vec::Vec;
 
     use io_free::{
-        fs::{Fs, FsDirEntry, FsKind},
+        fs::{Fs, dir::FsDirEntry, path::FsKind},
         io::Io,
     };
     use io_maildir::{
@@ -695,7 +695,7 @@ mod locate_many {
     use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
     use io_free::{
-        fs::{Fs, FsKind},
+        fs::{Fs, path::FsKind},
         io::Io,
     };
     use io_maildir::{
@@ -803,7 +803,7 @@ mod r#move {
     use alloc::vec::Vec;
 
     use io_free::{
-        fs::{Fs, FsError, FsKind},
+        fs::{Fs, FsError, path::FsKind},
         io::Io,
     };
     use io_maildir::{entry::r#move::*, maildir::Maildir, options::MaildirOptions};
@@ -931,7 +931,7 @@ mod store {
     use alloc::string::ToString;
 
     use io_free::{
-        fs::{Fs, FsError, FsKind},
+        fs::{Fs, FsError, path::FsKind},
         io::Io,
     };
     use io_maildir::{

@@ -4,18 +4,23 @@
 //! still in the new subdirectory, where a Maildir name has no info
 //! suffix to hold a flag.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "std"))]
+
+mod on_disk;
 
 use std::path::Path;
 
 use io_maildir::{
-    client::{MaildirClient, std::MaildirClientStd},
+    client::MaildirRun,
+    entry::MaildirUnique,
     entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
 };
 use tempfile::tempdir;
+
+use crate::on_disk::OnDisk;
 
 fn eml() -> Vec<u8> {
     [
@@ -30,9 +35,13 @@ fn eml() -> Vec<u8> {
     .into_bytes()
 }
 
-fn setup(client: &mut MaildirClientStd) -> Maildir {
-    client.maildir_create("inbox").expect("create inbox");
-    client.maildir_load("inbox").expect("load inbox")
+fn setup(disk: &mut OnDisk) -> Maildir {
+    disk.app
+        .maildir_create(&disk.session, "inbox")
+        .expect("create inbox");
+    disk.app
+        .maildir_load(&disk.session, "inbox")
+        .expect("load inbox")
 }
 
 #[test]
@@ -41,16 +50,26 @@ fn adding_a_flag_moves_the_entry_out_of_new() {
     let dir = tempdir().unwrap();
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
 
-    let mut client = MaildirClientStd::new(root);
-    let inbox = setup(&mut client);
+    let mut disk = OnDisk::new(root);
+    let inbox = setup(&mut disk);
 
-    let MaildirEntryStoreOutput { id, path } = client
-        .entry_store(&inbox, MaildirSubdir::New, &MaildirFlags::default(), eml())
+    let MaildirEntryStoreOutput { id, path } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &inbox,
+            MaildirSubdir::New,
+            &MaildirFlags::default(),
+            eml(),
+            MaildirUnique::draw(),
+        )
         .expect("store message in new");
     assert_eq!(path, inbox.new().join(&id));
 
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    client.flags_add(&inbox, &id, &seen).expect("add seen flag");
+    disk.app
+        .maildir_flags_add(&disk.session, &inbox, &id, &seen, MaildirUnique::draw())
+        .expect("add seen flag");
 
     assert!(
         !Path::new(path.as_str()).exists(),
@@ -67,8 +86,9 @@ fn adding_a_flag_moves_the_entry_out_of_new() {
         path: located,
         subdir,
         flags,
-    } = client
-        .entry_locate(&inbox, &id)
+    } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id)
         .expect("locate moved entry");
     assert_eq!(located, moved);
     assert_eq!(subdir, MaildirSubdir::Cur);
@@ -81,24 +101,34 @@ fn removing_an_absent_flag_leaves_the_entry_in_new() {
     let dir = tempdir().unwrap();
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
 
-    let mut client = MaildirClientStd::new(root);
-    let inbox = setup(&mut client);
+    let mut disk = OnDisk::new(root);
+    let inbox = setup(&mut disk);
 
-    let MaildirEntryStoreOutput { id, path } = client
-        .entry_store(&inbox, MaildirSubdir::New, &MaildirFlags::default(), eml())
+    let MaildirEntryStoreOutput { id, path } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &inbox,
+            MaildirSubdir::New,
+            &MaildirFlags::default(),
+            eml(),
+            MaildirUnique::draw(),
+        )
         .expect("store message in new");
 
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    client
-        .flags_remove(&inbox, &id, &seen)
+    disk.app
+        .maildir_flags_remove(&disk.session, &inbox, &id, &seen)
         .expect("remove seen flag");
 
     assert!(
         Path::new(path.as_str()).exists(),
         "a write that clears nothing must leave the entry unread in new",
     );
-    let MaildirEntryLocateOutput { subdir, .. } =
-        client.entry_locate(&inbox, &id).expect("locate entry");
+    let MaildirEntryLocateOutput { subdir, .. } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id)
+        .expect("locate entry");
     assert_eq!(subdir, MaildirSubdir::New);
 }
 
@@ -112,8 +142,8 @@ fn a_flag_write_replaces_no_other_entry() {
     let dir = tempdir().unwrap();
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
 
-    let mut client = MaildirClientStd::new(root);
-    let inbox = setup(&mut client);
+    let mut disk = OnDisk::new(root);
+    let inbox = setup(&mut disk);
 
     let fresh = inbox.new().join("abc");
     let other = inbox.cur().join("abc:2,S");
@@ -121,7 +151,9 @@ fn a_flag_write_replaces_no_other_entry() {
     std::fs::write(other.as_str(), b"B").unwrap();
 
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    let added = client.flags_add(&inbox, "abc", &seen);
+    let added =
+        disk.app
+            .maildir_flags_add(&disk.session, &inbox, "abc", &seen, MaildirUnique::draw());
 
     assert!(added.is_err(), "the write replaced another entry");
     assert_eq!(std::fs::read(other.as_str()).unwrap(), b"B");

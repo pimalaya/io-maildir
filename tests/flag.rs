@@ -122,7 +122,7 @@ mod add {
     use alloc::vec::Vec;
 
     use io_free::{
-        fs::{Fs, FsKind},
+        fs::{Fs, path::FsKind},
         io::Io,
     };
     use io_maildir::{
@@ -243,7 +243,7 @@ mod add {
 mod remove {
     use alloc::vec::Vec;
 
-    use io_free::fs::FsKind;
+    use io_free::fs::path::FsKind;
     use io_maildir::{
         flag::{MaildirFlag, MaildirFlags, remove::*},
         options::MaildirOptions,
@@ -304,7 +304,7 @@ mod remove {
 mod set {
     use alloc::vec::Vec;
 
-    use io_free::fs::FsKind;
+    use io_free::fs::path::FsKind;
     use io_maildir::{
         flag::{MaildirFlag, MaildirFlags, set::*},
         options::MaildirOptions,

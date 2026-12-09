@@ -1,68 +1,103 @@
 //! # Skipped syncs
 //!
-//! What the client does when told to skip the flushes.
+//! A delivery on a catalogue whose filesystem module acknowledges the
+//! flushes without flushing, as a bulk import may choose.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "std"))]
 
-use std::{fs, path::Path};
+mod on_disk;
 
-use io_free::{fs::Fs, io::Io};
+use std::fs;
+
 use io_maildir::{
-    client::{MaildirClient, std::MaildirClientStd},
-    coroutine::MaildirFsError,
-    entry::store::MaildirEntryStoreOutput,
+    client::{MaildirRun, MaildirSession},
+    entry::{MaildirUnique, store::MaildirEntryStoreOutput},
     flag::MaildirFlags,
     maildir::MaildirSubdir,
-    path::MaildirFsPath,
 };
 use tempfile::tempdir;
 
-/// Asks for a file sync then a directory sync of `root/missing`.
-async fn syncs(io: Io<Fs>, root: &Path) -> Result<(), MaildirFsError> {
-    let path = root.join("missing").to_string_lossy().into_owned();
-    let path = MaildirFsPath::from(path);
-    let fail = |err| MaildirFsError::new(path.clone(), err);
+use crate::on_disk::OnDisk;
 
-    io.file_sync(path.as_str()).await.map_err(fail)?;
-    io.dir_sync(path.as_str()).await.map_err(fail)?;
-    Ok(())
+/// An fs module flushing nothing: io-free-hosts' own, the flush requests
+/// acknowledged without reaching the disk.
+mod unsynced {
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        fs::{Fs, FsIo, FsYield, dir::FsDirSync, file::FsFileSync},
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+    use io_free_hosts::fs::std::FsHostStd;
+
+    pub struct FsUnsynced(FsHostStd);
+
+    impl app::Module<'_> for FsUnsynced {
+        type Vocab = Fs;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self(FsHostStd::new())
+        }
+    }
+
+    impl<V: FsIo> Serve<Fs, V> for FsUnsynced {
+        fn serve<B: HostBuffers>(&mut self, ask: FsYield, answer: Answer<'_, V, B>) {
+            match ask {
+                FsYield::FileSync(_) => answer.reply(<V as Yields<FsFileSync>>::reply(Ok(()))),
+                FsYield::DirSync(_) => answer.reply(<V as Yields<FsDirSync>>::reply(Ok(()))),
+                ask => self.0.serve(ask, answer),
+            }
+        }
+    }
+
+    pub type Module<'a> = FsUnsynced;
+
+    pub type Slot = slot::Fs;
 }
 
-#[test]
-fn skip_sync_acknowledges_the_requests_without_touching_the_path() {
-    let dir = tempdir().unwrap();
-    let mut client = MaildirClientStd::new(dir.path().to_string_lossy().into_owned());
+/// A catalogue whose fs module acknowledges the flushes without flushing.
+mod skipping {
+    io_free::app! {
+        fs: crate::unsynced;
+    }
+}
 
-    let err = client
-        .run(syncs(Io::new(), dir.path()))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("missing"), "{err}");
+/// Delivers `hello` into the Maildir at the store root of `session`.
+fn deliver(app: &mut impl MaildirRun, session: &MaildirSession) {
+    let maildir = app.maildir_load(session, "").unwrap();
+    let flags = MaildirFlags::default();
+    let contents = b"hello".to_vec();
+    let unique = MaildirUnique::draw();
 
-    client.skip_sync = true;
-    client.run(syncs(Io::new(), dir.path())).unwrap();
+    let MaildirEntryStoreOutput { path, .. } = app
+        .maildir_entry_store(
+            session,
+            &maildir,
+            MaildirSubdir::New,
+            &flags,
+            contents,
+            unique,
+        )
+        .unwrap();
+    assert_eq!(fs::read(path.as_str()).unwrap(), b"hello");
 }
 
 #[test]
 fn a_delivery_completes_with_and_without_the_flushes() {
-    for skip_sync in [false, true] {
+    for skip in [false, true] {
         let dir = tempdir().unwrap();
         for subdir in ["cur", "new", "tmp"] {
             fs::create_dir_all(dir.path().join(subdir)).unwrap();
         }
 
-        let mut client = MaildirClientStd::new(dir.path().to_string_lossy().into_owned());
-        client.skip_sync = skip_sync;
-        let maildir = client.maildir_load("").unwrap();
+        let mut disk = OnDisk::new(dir.path().to_string_lossy().into_owned());
 
-        let MaildirEntryStoreOutput { path, .. } = client
-            .entry_store(
-                &maildir,
-                MaildirSubdir::New,
-                &MaildirFlags::default(),
-                b"hello".to_vec(),
-            )
-            .unwrap();
-        assert_eq!(fs::read(path.as_str()).unwrap(), b"hello");
+        match skip {
+            false => deliver(&mut disk.app, &disk.session),
+            true => deliver(&mut skipping::App::new(&()), &disk.session),
+        }
     }
 }

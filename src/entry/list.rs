@@ -5,21 +5,29 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! let maildir = client.maildir_load("inbox").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
 //!
-//! for entry in client.entry_list(&maildir).unwrap() {
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
+//!
+//! for entry in app.maildir_entry_list(&maildir).unwrap() {
 //!     println!("{}", entry.path());
 //! }
+//! # }
 //! ```
 
 use core::{error::Error, fmt};
 
 use alloc::collections::BTreeSet;
 
-use io_free::{fs::FsKind, io::Io};
+use io_free::{fs::path::FsKind, io::Io};
 use log::debug;
 
 use crate::{

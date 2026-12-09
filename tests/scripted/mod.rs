@@ -5,6 +5,9 @@
 //! reply. [`tree`] answers from an in-memory tree instead, the next one
 //! each time a directory is read again, acknowledging every change: for
 //! tests about what a coroutine finds rather than the order it asks.
+//!
+//! [`fs`] is the filesystem module of a test catalogue, answering each
+//! request with a function.
 
 #![allow(dead_code)]
 
@@ -19,8 +22,10 @@ use alloc::{
 use io_free::{
     buffer::ReadBufferNone,
     fs::{
-        Fs, FsDirEntry, FsDirRemoveParams, FsError, FsFileWriteMode, FsFileWriteParams, FsKind,
-        FsMeta, FsOutput, FsPathPair, FsYield,
+        Fs, FsError, FsOutput, FsYield,
+        dir::{FsDirEntry, FsDirRemoveParams},
+        file::{FsFileWriteMode, FsFileWriteParams},
+        path::{FsKind, FsMeta, FsPathPair},
     },
     pump::{Pump, PumpState},
 };
@@ -29,34 +34,34 @@ use io_maildir::entry::MaildirUnique;
 /// One filesystem request, as the coroutine asked it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Ask {
-    /// [`FsPathMeta`](io_free::fs::FsPathMeta) of this path.
+    /// [`FsPathMeta`](io_free::fs::path::FsPathMeta) of this path.
     Meta(String),
-    /// [`FsPathRename`](io_free::fs::FsPathRename) from, to.
+    /// [`FsPathRename`](io_free::fs::path::FsPathRename) from, to.
     Rename(String, String),
-    /// [`FsPathCanonicalize`](io_free::fs::FsPathCanonicalize) of this
+    /// [`FsPathCanonicalize`](io_free::fs::path::FsPathCanonicalize) of this
     /// path.
     Canonicalize(String),
-    /// [`FsDirRead`](io_free::fs::FsDirRead) of this path.
+    /// [`FsDirRead`](io_free::fs::dir::FsDirRead) of this path.
     DirRead(String),
-    /// [`FsDirCreate`](io_free::fs::FsDirCreate) of this path.
+    /// [`FsDirCreate`](io_free::fs::dir::FsDirCreate) of this path.
     DirCreate(String),
-    /// Recursive [`FsDirRemove`](io_free::fs::FsDirRemove) of this path.
+    /// Recursive [`FsDirRemove`](io_free::fs::dir::FsDirRemove) of this path.
     DirRemove(String),
-    /// [`FsDirSync`](io_free::fs::FsDirSync) of this path.
+    /// [`FsDirSync`](io_free::fs::dir::FsDirSync) of this path.
     DirSync(String),
-    /// [`FsFileRead`](io_free::fs::FsFileRead) of this path.
+    /// [`FsFileRead`](io_free::fs::file::FsFileRead) of this path.
     FileRead(String),
-    /// [`FsFileWrite`](io_free::fs::FsFileWrite) creating this path new
+    /// [`FsFileWrite`](io_free::fs::file::FsFileWrite) creating this path new
     /// and empty ([`FsFileWriteMode::CreateNew`]).
     FileCreate(String),
-    /// [`FsFileWrite`](io_free::fs::FsFileWrite) of these bytes as the
+    /// [`FsFileWrite`](io_free::fs::file::FsFileWrite) of these bytes as the
     /// whole file at this path ([`FsFileWriteMode::Create`]).
     FileWrite(String, Vec<u8>),
-    /// [`FsFileRemove`](io_free::fs::FsFileRemove) of this path.
+    /// [`FsFileRemove`](io_free::fs::file::FsFileRemove) of this path.
     FileRemove(String),
-    /// [`FsFileCopy`](io_free::fs::FsFileCopy) from, to.
+    /// [`FsFileCopy`](io_free::fs::file::FsFileCopy) from, to.
     FileCopy(String, String),
-    /// [`FsFileSync`](io_free::fs::FsFileSync) of this path.
+    /// [`FsFileSync`](io_free::fs::file::FsFileSync) of this path.
     FileSync(String),
 }
 
@@ -397,4 +402,59 @@ pub fn unique() -> MaildirUnique {
         counter: 4,
         hostname: "host".into(),
     }
+}
+
+/// The filesystem module of a test catalogue.
+pub mod fs {
+    use alloc::{boxed::Box, vec::Vec};
+
+    use io_free::{
+        app::{self, Serve, ServeAsync},
+        buffer::HostBuffers,
+        fs::{Fs, FsYield},
+        pump::Answer,
+        slot,
+    };
+
+    use crate::scripted::{Ask, Reply, ask_of, output_of};
+
+    /// Answers each request with [`Self::answer`], telling every request.
+    pub struct ScriptedFs {
+        /// How each request is answered: by a failure of the test until
+        /// set.
+        pub answer: Box<dyn FnMut(&Ask) -> Reply + Send>,
+        /// Every request, in order.
+        pub asks: Vec<Ask>,
+    }
+
+    impl app::Module<'_> for ScriptedFs {
+        type Vocab = Fs;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self {
+                answer: Box::new(|ask| panic!("unexpected {ask:?}")),
+                asks: Vec::new(),
+            }
+        }
+    }
+
+    impl<V: app::Slot<slot::Fs, Vocab = Fs>> Serve<Fs, V> for ScriptedFs {
+        fn serve<B: HostBuffers>(&mut self, ask: FsYield, answer: Answer<'_, V, B>) {
+            let ask = ask_of(ask);
+            let reply = (self.answer)(&ask);
+            answer.reply(<V as app::Slot<slot::Fs>>::reply(output_of(&ask, reply)));
+            self.asks.push(ask);
+        }
+    }
+
+    impl<V: app::Slot<slot::Fs, Vocab = Fs>> ServeAsync<Fs, V> for ScriptedFs {
+        async fn serve<B: HostBuffers>(&mut self, ask: FsYield, answer: Answer<'_, V, B>) {
+            Serve::serve(self, ask, answer)
+        }
+    }
+
+    pub type Module<'a> = ScriptedFs;
+
+    pub type Slot = slot::Fs;
 }

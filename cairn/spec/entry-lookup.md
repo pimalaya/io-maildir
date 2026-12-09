@@ -59,7 +59,7 @@ A host that reads the kind of an entry after its name reports an entry gone in b
 
 ### Requirement: Many identifiers resolve from one read
 
-`maildir_entry_locate_many` and `MaildirClient::entry_locate_many` SHALL resolve any number of identifiers from one read of each of `new/`, `tmp/` and `cur/`, each to the entry the single lookup selects, `tmp/` matching by complete basename only. An identifier naming no entry SHALL be left out of the result.
+`maildir_entry_locate_many`, coroutine and command alike, SHALL resolve any number of identifiers from one read of each of `new/`, `tmp/` and `cur/`, each to the entry the single lookup selects, `tmp/` matching by complete basename only. An identifier naming no entry SHALL be left out of the result.
 
 #### Scenario: Four identifiers
 

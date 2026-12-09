@@ -38,7 +38,7 @@ Check the structure yourself against the strict rules (CAIRN.md §8): a discover
 
 - Run every cargo command through the nix devshell: `nix develop --command cargo <...>`.
 - Run `cargo fmt` on the crate after finishing code changes.
-- The crate is unconditionally `no_std`; the coroutines are `async fn`s over io-free asking its filesystem requests and stay I/O-free. The `client` feature adds the client traits, still `no_std`; `std` is gated on the `std` feature, whose `MaildirClientStd` answers every filesystem request.
+- The crate is unconditionally `no_std`; the coroutines are `async fn`s over io-free asking its filesystem requests and stay I/O-free. The `client` feature adds the `MaildirRun` and `MaildirRunAsync` commands and the `MaildirSession`, still `no_std`; the crate ships no client building its own host, the application's `app!` catalogue (io-free-hosts' `fs::std` module, say) answers the requests. The `std` feature adds `MaildirUnique::draw` alone.
 - Never adjust production code to fit a test: adjust the test to match correct behaviour.
 - No em dashes in prose, per the Pimalaya guidelines.
 - A user-facing change also lands in CHANGELOG.md, which is a release-scoped roll-up over the Cairn log, not a replacement for it.

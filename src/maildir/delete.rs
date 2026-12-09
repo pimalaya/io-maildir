@@ -5,10 +5,18 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! client.maildir_delete("inbox").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! app.maildir_delete(&session, "inbox").unwrap();
+//! # }
 //! ```
 
 use core::{error::Error, fmt};

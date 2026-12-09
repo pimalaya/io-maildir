@@ -8,7 +8,7 @@ extern crate alloc;
 mod scripted;
 
 mod load {
-    use io_free::{fs::FsKind, io::Io};
+    use io_free::{fs::path::FsKind, io::Io};
     use io_maildir::{dovecot::load::*, maildir::Maildir};
 
     use crate::scripted::*;
@@ -46,7 +46,7 @@ mod store {
     use alloc::{collections::BTreeMap, vec::Vec};
 
     use io_free::{
-        fs::{Fs, FsError, FsKind},
+        fs::{Fs, FsError, path::FsKind},
         io::Io,
     };
     use io_maildir::{coroutine::MaildirFsError, dovecot::store::*, maildir::Maildir};

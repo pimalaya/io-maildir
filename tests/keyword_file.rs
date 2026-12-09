@@ -2,30 +2,35 @@
 //!
 //! How the dovecot-keywords file is read and rewritten on a real disk.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "std"))]
+
+mod on_disk;
 
 use std::{fs, path::Path};
 
 use io_maildir::{
-    client::{MaildirClient, std::MaildirClientStd},
+    client::MaildirRun,
+    entry::MaildirUnique,
     flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
 };
 use tempfile::tempdir;
 
+use crate::on_disk::OnDisk;
+
 /// A root Maildir whose `dovecot-keywords` file holds `table`, and a
-/// client resolving keywords through it.
-fn store_with(root: &Path, table: &[u8]) -> (MaildirClientStd, Maildir) {
+/// catalogue and session resolving keywords through it.
+fn store_with(root: &Path, table: &[u8]) -> (OnDisk, Maildir) {
     for subdir in ["cur", "new", "tmp"] {
         fs::create_dir_all(root.join(subdir)).unwrap();
     }
     fs::write(root.join("dovecot-keywords"), table).unwrap();
 
-    let mut client = MaildirClientStd::new(root.to_string_lossy().into_owned());
-    client.options.dovecot_keywords = true;
-    let maildir = client.maildir_load("").unwrap();
+    let mut disk = OnDisk::new(root.to_string_lossy().into_owned());
+    disk.session.options.dovecot_keywords = true;
+    let maildir = disk.app.maildir_load(&disk.session, "").unwrap();
 
-    (client, maildir)
+    (disk, maildir)
 }
 
 fn keyword(name: &str) -> MaildirFlags {
@@ -43,14 +48,16 @@ fn names(root: &Path, subdir: &str) -> Vec<String> {
 fn a_new_keyword_keeps_the_lines_beyond_the_letters() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (mut client, maildir) = store_with(root, b"0 $Junk\n26 Beyond\n30 Far\n");
+    let (mut disk, maildir) = store_with(root, b"0 $Junk\n26 Beyond\n30 Far\n");
 
-    client
-        .entry_store(
+    disk.app
+        .maildir_entry_store(
+            &disk.session,
             &maildir,
             MaildirSubdir::Cur,
             &keyword("Work"),
             b"\r\n".to_vec(),
+            MaildirUnique::draw(),
         )
         .unwrap();
 
@@ -66,17 +73,25 @@ fn a_file_that_does_not_parse_is_not_rewritten() {
     for file in files {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        let (mut client, maildir) = store_with(root, file);
+        let (mut disk, maildir) = store_with(root, file);
         fs::write(root.join("cur/1.host:2,a"), b"\r\n").unwrap();
 
-        let stored = client.entry_store(
+        let stored = disk.app.maildir_entry_store(
+            &disk.session,
             &maildir,
             MaildirSubdir::Cur,
             &keyword("Work"),
             b"\r\n".to_vec(),
+            MaildirUnique::draw(),
         );
         assert!(stored.is_err());
-        let added = client.flags_add(&maildir, "1.host", &keyword("Work"));
+        let added = disk.app.maildir_flags_add(
+            &disk.session,
+            &maildir,
+            "1.host",
+            &keyword("Work"),
+            MaildirUnique::draw(),
+        );
         assert!(added.is_err());
 
         assert_eq!(fs::read(root.join("dovecot-keywords")).unwrap(), file);
@@ -89,10 +104,13 @@ fn a_file_that_does_not_parse_is_not_rewritten() {
 fn a_file_holding_a_stray_line_still_names_its_keywords() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (mut client, maildir) = store_with(root, b"0 $Junk\nnot a slot\n");
+    let (mut disk, maildir) = store_with(root, b"0 $Junk\nnot a slot\n");
     fs::write(root.join("cur/1.host:2,a"), b"\r\n").unwrap();
 
-    let entry = client.entry_get(&maildir, "1.host").unwrap();
+    let entry = disk
+        .app
+        .maildir_entry_get(&disk.session, &maildir, "1.host")
+        .unwrap();
     let flags: Vec<&MaildirFlag> = entry.flags().iter().collect();
     assert_eq!(flags, [&MaildirFlag::keyword("$Junk")]);
 }
@@ -100,13 +118,27 @@ fn a_file_holding_a_stray_line_still_names_its_keywords() {
 #[test]
 fn a_copy_into_a_file_that_does_not_parse_delivers_nothing() {
     let dir = tempdir().unwrap();
-    let (mut client, source) = store_with(&dir.path().join("A"), b"0 $Important\n");
+    let (mut disk, source) = store_with(&dir.path().join("A"), b"0 $Important\n");
     let (_, target) = store_with(&dir.path().join("B"), b"0 $Junk\nnot a slot\n");
     fs::write(dir.path().join("A/cur/1.host:2,Sa"), b"\r\n").unwrap();
 
-    let copied = client.entry_copy("1.host", &source, &target, None);
+    let copied = disk.app.maildir_entry_copy(
+        &disk.session,
+        "1.host",
+        &source,
+        &target,
+        None,
+        MaildirUnique::draw(),
+    );
     assert!(copied.is_err());
-    let moved = client.entry_move("1.host", &source, &target, None);
+    let moved = disk.app.maildir_entry_move(
+        &disk.session,
+        "1.host",
+        &source,
+        &target,
+        None,
+        MaildirUnique::draw(),
+    );
     assert!(moved.is_err());
 
     assert_eq!(names(&dir.path().join("A"), "cur"), ["1.host:2,Sa"]);
@@ -124,7 +156,7 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
 
     let dir = tempdir().unwrap();
     let root = dir.path().join("A");
-    let (mut client, source) = store_with(&root, b"0 $Important\n");
+    let (mut disk, source) = store_with(&root, b"0 $Important\n");
     let (_, target) = store_with(&dir.path().join("B"), b"0 $Junk\n");
     fs::write(root.join("cur/1.host:2,Sa"), b"\r\n").unwrap();
     fs::write(root.join("cur/2.host:2,S"), b"\r\n").unwrap();
@@ -135,9 +167,23 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
         return;
     }
 
-    let copied = client.entry_copy("1.host", &source, &target, None);
+    let copied = disk.app.maildir_entry_copy(
+        &disk.session,
+        "1.host",
+        &source,
+        &target,
+        None,
+        MaildirUnique::draw(),
+    );
     assert!(copied.is_err());
-    let moved = client.entry_move("1.host", &source, &target, None);
+    let moved = disk.app.maildir_entry_move(
+        &disk.session,
+        "1.host",
+        &source,
+        &target,
+        None,
+        MaildirUnique::draw(),
+    );
     assert!(moved.is_err());
 
     assert!(names(&root, "cur").contains(&String::from("1.host:2,Sa")));
@@ -146,7 +192,16 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
     let table = fs::read(dir.path().join("B/dovecot-keywords")).unwrap();
     assert_eq!(table, b"0 $Junk\n");
 
-    client.entry_move("2.host", &source, &target, None).unwrap();
+    disk.app
+        .maildir_entry_move(
+            &disk.session,
+            "2.host",
+            &source,
+            &target,
+            None,
+            MaildirUnique::draw(),
+        )
+        .unwrap();
     assert_eq!(names(&root, "cur"), ["1.host:2,Sa"]);
     assert_eq!(names(&dir.path().join("B"), "cur").len(), 1);
 }
@@ -155,16 +210,22 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
 fn a_keyword_differing_by_case_takes_the_slot_the_file_names() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let (mut client, maildir) = store_with(root, b"0 $Forwarded\n");
+    let (mut disk, maildir) = store_with(root, b"0 $Forwarded\n");
     fs::write(root.join("cur/1.host:2,"), b"\r\n").unwrap();
 
-    client
-        .flags_add(&maildir, "1.host", &keyword("$forwarded"))
+    disk.app
+        .maildir_flags_add(
+            &disk.session,
+            &maildir,
+            "1.host",
+            &keyword("$forwarded"),
+            MaildirUnique::draw(),
+        )
         .unwrap();
     assert_eq!(names(root, "cur"), ["1.host:2,a"]);
 
-    client
-        .flags_remove(&maildir, "1.host", &keyword("$FORWARDED"))
+    disk.app
+        .maildir_flags_remove(&disk.session, &maildir, "1.host", &keyword("$FORWARDED"))
         .unwrap();
     assert_eq!(names(root, "cur"), ["1.host:2,"]);
 

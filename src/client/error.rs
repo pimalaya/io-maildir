@@ -1,14 +1,11 @@
 //! # Maildir client error
 //!
-//! [`MaildirClientError`], the error of every client surface: the failed
-//! coroutine, or the implementation's own means of answering requests.
+//! [`MaildirClientError`], the error of every command: the error of the
+//! coroutine that failed.
 
 use core::{error::Error, fmt};
 
-use alloc::boxed::Box;
-
 use crate::{
-    coroutine::MaildirFsError,
     dovecot::{load::MaildirDovecotLoadError, store::MaildirDovecotStoreError},
     entry::{
         copy::MaildirEntryCopyError, delete::MaildirEntryDeleteError, get::MaildirEntryGetError,
@@ -23,11 +20,11 @@ use crate::{
     },
 };
 
-/// Errors returned by the [`MaildirClient`] and [`MaildirClientAsync`]
-/// operations.
+/// Errors returned by the [`MaildirRun`] and [`MaildirRunAsync`]
+/// commands.
 ///
-/// [`MaildirClient`]: crate::client::MaildirClient
-/// [`MaildirClientAsync`]: crate::client::MaildirClientAsync
+/// [`MaildirRun`]: crate::client::MaildirRun
+/// [`MaildirRunAsync`]: crate::client::MaildirRunAsync
 #[derive(Debug)]
 pub enum MaildirClientError {
     /// The dovecot-keywords load coroutine failed.
@@ -68,10 +65,6 @@ pub enum MaildirClientError {
     EntryRead(MaildirEntryReadError),
     /// The entry-store coroutine failed.
     EntryStore(MaildirEntryStoreError),
-    /// A coroutine of the caller's own failed on a filesystem request.
-    Fs(MaildirFsError),
-    /// The implementation's own means of answering requests failed.
-    Transport(Box<dyn Error + Send + Sync>),
 }
 
 impl fmt::Display for MaildirClientError {
@@ -96,8 +89,6 @@ impl fmt::Display for MaildirClientError {
             Self::EntryMove(err) => fmt::Display::fmt(err, f),
             Self::EntryRead(err) => fmt::Display::fmt(err, f),
             Self::EntryStore(err) => fmt::Display::fmt(err, f),
-            Self::Fs(err) => fmt::Display::fmt(err, f),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -124,8 +115,6 @@ impl Error for MaildirClientError {
             Self::EntryMove(err) => err.source(),
             Self::EntryRead(err) => err.source(),
             Self::EntryStore(err) => err.source(),
-            Self::Fs(err) => err.source(),
-            Self::Transport(err) => err.source(),
         }
     }
 }
@@ -241,11 +230,5 @@ impl From<MaildirEntryReadError> for MaildirClientError {
 impl From<MaildirEntryStoreError> for MaildirClientError {
     fn from(err: MaildirEntryStoreError) -> Self {
         Self::EntryStore(err)
-    }
-}
-
-impl From<MaildirFsError> for MaildirClientError {
-    fn from(err: MaildirFsError) -> Self {
-        Self::Fs(err)
     }
 }

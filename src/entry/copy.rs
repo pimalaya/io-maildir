@@ -22,17 +22,35 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_maildir::{
+//!     client::{MaildirRun, MaildirSession},
+//!     entry::MaildirUnique,
+//! };
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! let source = client.maildir_load("inbox").unwrap();
-//! let target = client.maildir_load("archive").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
 //!
-//! let id = client
-//!     .entry_copy("1700000000.1.M0P1.host", &source, &target, None)
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let source = app.maildir_load(&session, "inbox").unwrap();
+//! let target = app.maildir_load(&session, "archive").unwrap();
+//!
+//! let id = app
+//!     .maildir_entry_copy(
+//!         &session,
+//!         "1700000000.1.M0P1.host",
+//!         &source,
+//!         &target,
+//!         None,
+//!         MaildirUnique::draw(),
+//!     )
 //!     .unwrap();
 //!
 //! println!("copied as {id}");
+//! # }
 //! ```
 
 use core::{error::Error, fmt};

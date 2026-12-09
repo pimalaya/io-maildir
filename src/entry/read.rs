@@ -5,18 +5,28 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::client::{MaildirClient, std::MaildirClientStd};
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! let maildir = client.maildir_load("inbox").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
 //!
-//! let entries = client.entry_list(&maildir).unwrap();
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
+//!
+//! let entries = app.maildir_entry_list(&maildir).unwrap();
 //! let entries: Vec<_> = entries.into_iter().collect();
-//! let read = client.entry_read_readable(&maildir, &entries).unwrap();
+//! let read = app
+//!     .maildir_entry_read_readable(&session, &maildir, &entries)
+//!     .unwrap();
 //!
 //! for entry in read.entries {
 //!     println!("{} bytes at {}", entry.contents().len(), entry.path());
 //! }
+//! # }
 //! ```
 
 use core::{error::Error, fmt};

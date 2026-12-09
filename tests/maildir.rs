@@ -129,7 +129,7 @@ mod delete {
     use alloc::vec::Vec;
 
     use io_free::{
-        fs::{Fs, FsKind},
+        fs::{Fs, path::FsKind},
         io::Io,
     };
     use io_maildir::{
@@ -209,8 +209,9 @@ mod list {
 
     use io_free::{
         fs::{
-            Fs, FsDirEntry, FsError,
-            FsKind::{self, Dir},
+            Fs, FsError,
+            dir::FsDirEntry,
+            path::FsKind::{self, Dir},
         },
         io::Io,
     };
@@ -396,7 +397,7 @@ mod list {
 
 mod load {
     use io_free::{
-        fs::{Fs, FsError, FsKind},
+        fs::{Fs, FsError, path::FsKind},
         io::Io,
     };
     use io_maildir::{
@@ -460,7 +461,7 @@ mod load {
 
 mod rename {
     use io_free::{
-        fs::{Fs, FsKind},
+        fs::{Fs, path::FsKind},
         io::Io,
     };
     use io_maildir::{

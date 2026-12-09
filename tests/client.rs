@@ -1,7 +1,7 @@
-//! # Client surface
+//! # Commands
 //!
-//! A client of its own over the scripted host, checking what the trait
-//! methods ask of it.
+//! The commands on scripted catalogues, blocking and asynchronous: what
+//! they take from the session and the unique inputs they are given.
 
 #![cfg(feature = "client")]
 
@@ -9,73 +9,102 @@ extern crate alloc;
 
 mod scripted;
 
-use alloc::vec::Vec;
+use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+use alloc::{boxed::Box, vec::Vec};
 
 use io_free::fs::FsError;
 use io_maildir::{
-    client::{MaildirClient, error::MaildirClientError},
-    entry::MaildirUnique,
+    client::{MaildirRun, MaildirRunAsync, MaildirSession},
     flag::MaildirFlags,
     maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
     store::MaildirStore,
 };
 
-use crate::scripted::{Ask, Reply, host, unique};
+use crate::scripted::{Ask, Reply, unique};
 
-/// A client of its own, answering every change done, every directory
-/// empty and every path missing, counting the unique names it drew.
-struct Own {
-    store: MaildirStore,
-    drawn: u32,
-    asks: Vec<Ask>,
-}
-
-impl MaildirClient for Own {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MaildirClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        MaildirClientError: From<E>,
-    {
-        let run = host(coroutine, |ask| match ask {
-            Ask::DirRead(_) => Reply::Entries(Vec::new()),
-            Ask::Meta(_) => Reply::Fail(FsError::NotFound),
-            _ => Reply::Done,
-        });
-        self.asks.extend(run.asks);
-        Ok(run.output?)
-    }
-
-    fn store(&self) -> &MaildirStore {
-        &self.store
-    }
-
-    fn unique(&mut self) -> MaildirUnique {
-        self.drawn += 1;
-        unique()
+mod blocking {
+    io_free::app! {
+        fs: crate::scripted::fs;
     }
 }
 
-#[test]
-fn only_an_operation_writing_a_file_of_its_own_draws_a_unique_name() {
+mod futures {
+    io_free::app_async! {
+        fs: crate::scripted::fs;
+    }
+}
+
+/// Answers every change done, every directory empty and every path
+/// missing.
+fn answer(ask: &Ask) -> Reply {
+    match ask {
+        Ask::DirRead(_) => Reply::Entries(Vec::new()),
+        Ask::Meta(_) => Reply::Fail(FsError::NotFound),
+        _ => Reply::Done,
+    }
+}
+
+fn session() -> MaildirSession {
     let store = MaildirStore {
         root: MaildirFsPath::from("root"),
         ..Default::default()
     };
-    let mut client = Own {
-        store,
-        drawn: 0,
-        asks: Vec::new(),
-    };
 
-    client.maildir_create("inbox").unwrap();
-    assert_eq!(client.drawn, 0);
-    assert_eq!(client.asks[0], Ask::dir_create("root/inbox"));
+    MaildirSession {
+        store,
+        options: Default::default(),
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// A name resolves under the session's store, and a delivery is named
+/// after the unique inputs it is given.
+#[test]
+fn the_commands_take_the_store_of_the_session_and_the_unique_given() {
+    let mut app = blocking::App::new(&());
+    app.modules.fs.answer = Box::new(answer);
+    let session = session();
+
+    app.maildir_create(&session, "inbox").unwrap();
+    assert_eq!(app.modules.fs.asks[0], Ask::dir_create("root/inbox"));
 
     let maildir = Maildir::from_path("root/inbox");
     let flags = MaildirFlags::default();
     let subdir = MaildirSubdir::New;
-    let out = client.entry_store(&maildir, subdir, &flags, Vec::new());
+    let out = app.maildir_entry_store(&session, &maildir, subdir, &flags, Vec::new(), unique());
     assert_eq!(out.unwrap().id, "1.#4M2P3.host");
-    assert_eq!(client.drawn, 1);
+}
+
+/// The asynchronous commands run the same coroutines, through the same
+/// module, as the blocking ones.
+#[test]
+fn the_commands_run_as_futures() {
+    let mut app = futures::App::new(&());
+    app.modules.fs.answer = Box::new(answer);
+    let session = session();
+
+    block_on(app.maildir_create(&session, "inbox")).unwrap();
+    assert_eq!(app.modules.fs.asks[0], Ask::dir_create("root/inbox"));
+
+    let maildir = Maildir::from_path("root/inbox");
+    let flags = MaildirFlags::default();
+    let subdir = MaildirSubdir::New;
+    let store = app.maildir_entry_store(&session, &maildir, subdir, &flags, Vec::new(), unique());
+    assert_eq!(block_on(store).unwrap().id, "1.#4M2P3.host");
 }

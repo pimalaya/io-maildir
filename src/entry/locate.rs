@@ -5,19 +5,27 @@
 //! ## Example
 //!
 //! ```rust,no_run
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
 //! use io_maildir::{
-//!     client::{MaildirClient, std::MaildirClientStd},
+//!     client::{MaildirRun, MaildirSession},
 //!     entry::locate::MaildirEntryLocateOutput,
 //! };
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! let maildir = client.maildir_load("inbox").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
 //!
-//! let MaildirEntryLocateOutput { path, subdir, flags } = client
-//!     .entry_locate(&maildir, "1700000000.1.M0P1.host")
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
+//!
+//! let MaildirEntryLocateOutput { path, subdir, flags } = app
+//!     .maildir_entry_locate(&maildir, "1700000000.1.M0P1.host")
 //!     .unwrap();
 //!
 //! println!("found {path} in /{subdir} with flags `{flags}`");
+//! # }
 //! ```
 
 use core::{error::Error, fmt};
@@ -29,7 +37,7 @@ use alloc::{
 };
 
 use io_free::{
-    fs::{FsDirEntry, FsKind},
+    fs::{dir::FsDirEntry, path::FsKind},
     io::Io,
 };
 use log::{debug, trace};

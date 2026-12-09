@@ -6,23 +6,38 @@
 //! ## Example
 //!
 //! ```rust,no_run
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
 //! use io_maildir::{
-//!     client::{MaildirClient, std::MaildirClientStd},
-//!     entry::store::MaildirEntryStoreOutput,
+//!     client::{MaildirRun, MaildirSession},
+//!     entry::{MaildirUnique, store::MaildirEntryStoreOutput},
 //!     flag::MaildirFlags,
 //!     maildir::MaildirSubdir,
 //! };
 //!
-//! let mut client = MaildirClientStd::new("/path/to/root");
-//! let maildir = client.maildir_load("inbox").unwrap();
+//! io_free::app! {
+//!     fs: io_free_hosts::fs::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
 //! let contents = b"From: alice@example.com\r\nSubject: Hello\r\n\r\nHello!\r\n".to_vec();
 //!
 //! let flags = MaildirFlags::default();
-//! let MaildirEntryStoreOutput { id, path } = client
-//!     .entry_store(&maildir, MaildirSubdir::New, &flags, contents)
+//! let MaildirEntryStoreOutput { id, path } = app
+//!     .maildir_entry_store(
+//!         &session,
+//!         &maildir,
+//!         MaildirSubdir::New,
+//!         &flags,
+//!         contents,
+//!         MaildirUnique::draw(),
+//!     )
 //!     .unwrap();
 //!
 //! println!("stored {id} at {path}");
+//! # }
 //! ```
 
 use core::{error::Error, fmt};

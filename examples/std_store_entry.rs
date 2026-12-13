@@ -1,7 +1,7 @@
 //! # Store an entry
 //!
 //! Example: store an entry in a Maildir, blocking, on a catalogue over
-//! io-free-hosts' std filesystem module.
+//! io-fs-std's filesystem module.
 //!
 //! Run with:
 //!
@@ -19,7 +19,7 @@ use io_maildir::{
 use tempfile::tempdir;
 
 io_free::app! {
-    fs: io_free_hosts::fs::std;
+    fs: io_fs_std;
 }
 
 fn main() {

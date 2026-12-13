@@ -42,4 +42,4 @@ The listing SHALL skip a symlink whose target is a folder the walk already reach
 
 `maildir_load` SHALL report a `cur`, `new` or `tmp` subdirectory it cannot read the metadata of for another reason than its absence (a permission error) as that error naming the path, not as a missing subdirectory.
 
-A subdirectory replaced by a file after the load SHALL read as an empty one: io-free-hosts' `FsHostStd` answers the `ENOTDIR` of reading it as `NotFound`, so a listing or a lookup finds nothing there and fails no more than for a missing subdirectory.
+A subdirectory replaced by a file after the load SHALL read as an empty one: io-fs-std's `FsHostStd` answers the `ENOTDIR` of reading it as `NotFound`, so a listing or a lookup finds nothing there and fails no more than for a missing subdirectory.

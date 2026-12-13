@@ -26,10 +26,8 @@ mod copy {
 
     use alloc::vec::Vec;
 
-    use io_free::{
-        fs::{Fs, FsError, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{entry::copy::*, maildir::Maildir, options::MaildirOptions};
 
     use crate::scripted::*;
@@ -239,10 +237,8 @@ mod copy {
 }
 
 mod delete {
-    use io_free::{
-        fs::{Fs, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, path::FsKind};
     use io_maildir::{entry::delete::*, maildir::Maildir};
 
     use crate::scripted::*;
@@ -354,10 +350,8 @@ mod list {
         vec::Vec,
     };
 
-    use io_free::{
-        fs::{Fs, dir::FsDirEntry, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, dir::FsDirEntry, path::FsKind};
     use io_maildir::{
         entry::{MaildirEntry, list::*},
         maildir::Maildir,
@@ -449,10 +443,8 @@ mod list {
 mod locate {
     use alloc::vec::Vec;
 
-    use io_free::{
-        fs::{Fs, dir::FsDirEntry, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, dir::FsDirEntry, path::FsKind};
     use io_maildir::{
         entry::locate::*,
         flag::MaildirFlag,
@@ -681,7 +673,7 @@ mod locate {
             link: true,
         };
         let mut steps: Vec<Step> = probes("abc")
-            .map(|ask| ask.fail(io_free::fs::FsError::NotFound))
+            .map(|ask| ask.fail(io_fs::FsError::NotFound))
             .into();
         steps.push(Ask::dir_read("root/new").then(entries(&[])));
         steps.push(Ask::dir_read("root/cur").then(Reply::Entries(vec![link])));
@@ -694,10 +686,8 @@ mod locate {
 mod locate_many {
     use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
-    use io_free::{
-        fs::{Fs, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, path::FsKind};
     use io_maildir::{
         entry::{
             locate::{MaildirEntryLocateError, MaildirEntryLocateOutput, maildir_entry_locate},
@@ -802,10 +792,8 @@ mod locate_many {
 mod r#move {
     use alloc::vec::Vec;
 
-    use io_free::{
-        fs::{Fs, FsError, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{entry::r#move::*, maildir::Maildir, options::MaildirOptions};
 
     use crate::scripted::*;
@@ -873,10 +861,8 @@ mod r#move {
 }
 
 mod read {
-    use io_free::{
-        fs::{Fs, FsError},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError};
     use io_maildir::{
         entry::{MaildirEntry, read::*},
         maildir::Maildir,
@@ -930,10 +916,8 @@ mod store {
 
     use alloc::string::ToString;
 
-    use io_free::{
-        fs::{Fs, FsError, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{
         entry::store::*,
         flag::{MaildirFlag, MaildirFlags},

@@ -8,12 +8,13 @@ extern crate alloc;
 mod scripted;
 
 mod load {
-    use io_free::{fs::path::FsKind, io::Io};
+    use io_free::io::Io;
+    use io_fs::path::FsKind;
     use io_maildir::{dovecot::load::*, maildir::Maildir};
 
     use crate::scripted::*;
 
-    const IO: Io<io_free::fs::Fs> = Io::new();
+    const IO: Io<io_fs::Fs> = Io::new();
 
     fn maildir() -> Maildir {
         Maildir::from_path("root")
@@ -22,7 +23,7 @@ mod load {
     #[test]
     fn missing_file_returns_empty_table() {
         let maildir = maildir();
-        let steps = [Ask::meta("root/dovecot-keywords").fail(io_free::fs::FsError::NotFound)];
+        let steps = [Ask::meta("root/dovecot-keywords").fail(io_fs::FsError::NotFound)];
         let table = script(maildir_dovecot_load(IO, &maildir), &steps).unwrap();
         assert!(table.is_empty());
     }
@@ -45,10 +46,8 @@ mod store {
 
     use alloc::{collections::BTreeMap, vec::Vec};
 
-    use io_free::{
-        fs::{Fs, FsError, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{coroutine::MaildirFsError, dovecot::store::*, maildir::Maildir};
 
     use crate::scripted::*;

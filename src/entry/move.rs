@@ -24,7 +24,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -138,7 +138,7 @@ impl From<MaildirFsError> for MaildirEntryMoveError {
 ///
 /// The move replaces nothing: a name taken in the target subdirectory
 /// fails it with
-/// [`FsError::AlreadyExists`](io_free::fs::FsError::AlreadyExists)
+/// [`FsError::AlreadyExists`](io_fs::FsError::AlreadyExists)
 /// naming that name, the entry left where it was. The name is probed
 /// just before the rename, which narrows but does not close the race
 /// with another process taking it. Each move needs a `unique` given to

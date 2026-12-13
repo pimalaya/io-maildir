@@ -19,18 +19,17 @@ use tempfile::tempdir;
 
 use crate::on_disk::OnDisk;
 
-/// An fs module flushing nothing: io-free-hosts' own, the flush requests
+/// An fs module flushing nothing: io-fs-std's own, the flush requests
 /// acknowledged without reaching the disk.
 mod unsynced {
     use io_free::{
         app::{self, Serve},
         buffer::HostBuffers,
-        fs::{Fs, FsIo, FsYield, dir::FsDirSync, file::FsFileSync},
         pump::Answer,
-        slot,
         vocab::Yields,
     };
-    use io_free_hosts::fs::std::FsHostStd;
+    use io_fs::{Fs, FsIo, FsSlot, FsYield, dir::FsDirSync, file::FsFileSync};
+    use io_fs_std::FsHostStd;
 
     pub struct FsUnsynced(FsHostStd);
 
@@ -55,7 +54,7 @@ mod unsynced {
 
     pub type Module<'a> = FsUnsynced;
 
-    pub type Slot = slot::Fs;
+    pub type Slot = FsSlot;
 }
 
 /// A catalogue whose fs module acknowledges the flushes without flushing.

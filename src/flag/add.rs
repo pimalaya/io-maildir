@@ -14,7 +14,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -154,7 +154,7 @@ pub async fn maildir_flags_add<V: MaildirIo>(
 /// one whose flags do not change; a `/new` entry whose flags change
 /// moves to `/cur`, unless they are cleared, where it stays under its
 /// plain id. A name another entry holds fails with
-/// [`FsError::AlreadyExists`](io_free::fs::FsError::AlreadyExists) rather
+/// [`FsError::AlreadyExists`](io_fs::FsError::AlreadyExists) rather
 /// than replace it. The id comes from the located name, never from `id`,
 /// so a complete name never doubles the suffix.
 pub(crate) async fn flags_rename<V, E>(

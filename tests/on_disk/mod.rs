@@ -1,6 +1,6 @@
 //! # On-disk catalogue
 //!
-//! [`OnDisk`]: a catalogue over io-free-hosts' std filesystem module, and
+//! [`OnDisk`]: a catalogue over io-fs-std's filesystem module, and
 //! the session of a store rooted in a temporary directory.
 
 #![allow(dead_code)]
@@ -8,7 +8,7 @@
 use io_maildir::{client::MaildirSession, path::MaildirFsPath};
 
 io_free::app! {
-    fs: io_free_hosts::fs::std;
+    fs: io_fs_std;
 }
 
 /// The catalogue the commands run on, and the session they are lent.

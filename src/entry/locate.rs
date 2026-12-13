@@ -13,7 +13,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -36,10 +36,8 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{
-    fs::{dir::FsDirEntry, path::FsKind},
-    io::Io,
-};
+use io_free::io::Io;
+use io_fs::{dir::FsDirEntry, path::FsKind};
 use log::{debug, trace};
 
 use crate::{

@@ -10,7 +10,7 @@
 //! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -27,7 +27,8 @@ use core::{error::Error, fmt};
 
 use alloc::collections::BTreeSet;
 
-use io_free::{fs::path::FsKind, io::Io};
+use io_free::io::Io;
+use io_fs::path::FsKind;
 use log::debug;
 
 use crate::{

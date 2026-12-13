@@ -9,10 +9,8 @@ mod scripted;
 mod create {
     use alloc::vec::Vec;
 
-    use io_free::{
-        fs::{Fs, FsError},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError};
     use io_maildir::{
         maildir::create::*,
         path::{MaildirFsPath, MaildirPath},
@@ -128,10 +126,8 @@ mod create {
 mod delete {
     use alloc::vec::Vec;
 
-    use io_free::{
-        fs::{Fs, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, path::FsKind};
     use io_maildir::{
         maildir::delete::*,
         path::{MaildirFsPath, MaildirPath},
@@ -207,13 +203,11 @@ mod delete {
 mod list {
     use alloc::vec::Vec;
 
-    use io_free::{
-        fs::{
-            Fs, FsError,
-            dir::FsDirEntry,
-            path::FsKind::{self, Dir},
-        },
-        io::Io,
+    use io_free::io::Io;
+    use io_fs::{
+        Fs, FsError,
+        dir::FsDirEntry,
+        path::FsKind::{self, Dir},
     };
     use io_maildir::{
         maildir::{CUR, NEW, TMP, list::*},
@@ -396,10 +390,8 @@ mod list {
 }
 
 mod load {
-    use io_free::{
-        fs::{Fs, FsError, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{
         maildir::{CUR, load::*},
         path::{MaildirFsPath, MaildirPath},
@@ -460,10 +452,8 @@ mod load {
 }
 
 mod rename {
-    use io_free::{
-        fs::{Fs, path::FsKind},
-        io::Io,
-    };
+    use io_free::io::Io;
+    use io_fs::{Fs, path::FsKind};
     use io_maildir::{
         maildir::rename::*,
         path::{MaildirFsPath, MaildirPath},

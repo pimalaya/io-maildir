@@ -8,7 +8,7 @@ mod on_disk;
 
 use std::{fs, path::Path, time::Duration};
 
-use io_free::fs::FsError;
+use io_fs::FsError;
 use io_maildir::{
     client::{MaildirRun, error::MaildirClientError},
     coroutine::MaildirFsError,

@@ -4,8 +4,8 @@ Maildir client library for Rust
 
 This library is composed of 2 layers, both no_std:
 
-- Low-level **I/O-free** coroutines: `async fn`s over [io-free](https://github.com/pimalaya/io-free) containing the whole Maildir logic, usable anywhere
-- High-level **commands** (`client` feature): `MaildirRun` and `MaildirRunAsync`, io-free's runners extended with every Maildir operation, called on the application's `app!` catalogue; the filesystem belongs to its module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
+- Low-level **I/O-free** coroutines: `async fn`s over [io-free](https://github.com/pimalaya/io-free) and [io-fs](https://github.com/pimalaya/io-fs) containing the whole Maildir logic, usable anywhere
+- High-level **commands** (`client` feature): `MaildirRun` and `MaildirRunAsync`, io-free's runners extended with every Maildir operation, called on the application's `app!` catalogue; the filesystem belongs to its module ([io-fs-std](https://github.com/pimalaya/io-fs-std) is one)
 
 The `std` feature adds the reading of a delivery's unique-name inputs (clock, process id, host name) from the process.
 
@@ -23,7 +23,7 @@ The `std` feature adds the reading of a delivery's unique-name inputs (clock, pr
 
 ## Features
 
-- **I/O-free coroutines**: no_std `async fn`s asking io-free's filesystem requests, one path each; no filesystem calls, no async runtime, run them from any blocking, async or fuzz harness.
+- **I/O-free coroutines**: no_std `async fn`s asking io-fs's filesystem requests, one path each; no filesystem calls, no async runtime, run them from any blocking, async or fuzz harness.
 - **Maildir delivery**: write to the temporary directory, then atomically rename into place, minting a unique identifier from the current time, process id, a counter and hostname, given to the coroutine by its caller.
 - **Mailbox lifecycle**: create, delete, list and rename Maildirs by logical name.
 - **Layouts**: the nested layout, plain Maildir being its zero-subfolder case, and the Maildir++ flat-dotted layout with the root as inbox.
@@ -40,7 +40,7 @@ Maildir is a de-facto format rather than an RFC, so this library implements it a
 
 ## Usage
 
-An application declares its catalogue once with io-free's `app!`, its filesystem module from [io-free-hosts](https://github.com/pimalaya/io-free-hosts) or its own, then calls the commands of `MaildirRun` on it, lending them the `MaildirSession` of its store:
+An application declares its catalogue once with io-free's `app!`, its filesystem module from [io-fs-std](https://github.com/pimalaya/io-fs-std) or its own, then calls the commands of `MaildirRun` on it, lending them the `MaildirSession` of its store:
 
 ```rust,ignore
 use io_maildir::{
@@ -51,7 +51,7 @@ use io_maildir::{
 };
 
 io_free::app! {
-    fs: io_free_hosts::fs::std;
+    fs: io_fs_std;
 }
 
 let mut app = App::new(&());

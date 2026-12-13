@@ -30,15 +30,17 @@ required-features = ["client", "std"]
 
 [dev-dependencies]
 env_logger = "0.11"
-io-free-hosts = { version = "0.1", default-features = false, features = ["std", "fs"] }
+io-fs-std = { version = "0.1", default-features = false }
 tempfile = "3.20"
 
 [dependencies]
 gethostname = { version = "1", default-features = false, optional = true }
 io-free = { version = "0.1", default-features = false }
+io-fs = { version = "0.1", default-features = false }
 log = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false, optional = true }
 
 [patch.crates-io]
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
-io-free-hosts = { git = "https://github.com/pimalaya/io-free-hosts", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }

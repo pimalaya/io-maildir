@@ -30,7 +30,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -57,7 +57,8 @@ use core::{error::Error, fmt};
 
 use alloc::string::String;
 
-use io_free::{fs::FsError, io::Io};
+use io_free::io::Io;
+use io_fs::{FsAsk, FsError};
 use log::debug;
 
 use crate::{

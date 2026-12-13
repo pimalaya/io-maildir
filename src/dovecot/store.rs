@@ -16,7 +16,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -36,7 +36,8 @@ use core::{error::Error, fmt, str};
 
 use alloc::{collections::BTreeMap, string::String};
 
-use io_free::{fs::path::FsKind, io::Io};
+use io_free::io::Io;
+use io_fs::{FsAsk, path::FsKind};
 use log::debug;
 
 use crate::{
@@ -104,7 +105,7 @@ impl From<MaildirDovecotLoadError> for MaildirDovecotStoreError {
 /// The temporary file is first created empty, only when none is there,
 /// so a `unique` given to another operation still writing fails the
 /// store with
-/// [`FsError::AlreadyExists`](io_free::fs::FsError::AlreadyExists)
+/// [`FsError::AlreadyExists`](io_fs::FsError::AlreadyExists)
 /// naming it; the content is then written into it. A `tmp/` gone since
 /// the load is created again, once. A write, a flush or a rename failing
 /// removes the temporary file, the keyword file left as it was.

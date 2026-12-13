@@ -1,6 +1,6 @@
 //! # End-to-end Maildir test flow
 //!
-//! Runs the `MaildirRun` commands on a catalogue over io-free-hosts' std
+//! Runs the `MaildirRun` commands on a catalogue over io-fs-std's
 //! filesystem module, against a freshly created tempdir. The test is
 //! autonomous: it provisions its own Maildirs and its own messages, then
 //! exercises every public operation in sequence:

@@ -24,7 +24,7 @@ The scripted host of tests/scripted/mod.rs SHALL run a coroutine with no filesys
 
 ### Requirement: Commands run on test catalogues
 
-The commands SHALL be tested on `app!` and `app_async!` catalogues, never on a client of the tests' own: tests/client.rs over the scripted `fs` module of tests/scripted/mod.rs, answering each request with a function and telling every request; the end-to-end tests over io-free-hosts' `fs::std` in a temporary directory, never a real store, through tests/on_disk/mod.rs (`OnDisk`, the catalogue and the `MaildirSession` of the store). io-free-hosts SHALL be a dev-dependency only, with its `std` and `fs` features.
+The commands SHALL be tested on `app!` and `app_async!` catalogues, never on a client of the tests' own: tests/client.rs over the scripted `fs` module of tests/scripted/mod.rs, answering each request with a function and telling every request; the end-to-end tests over io-fs-std's module in a temporary directory, never a real store, through tests/on_disk/mod.rs (`OnDisk`, the catalogue and the `MaildirSession` of the store). io-fs-std SHALL be a dev-dependency only.
 
 #### Scenario: A test on disk
 

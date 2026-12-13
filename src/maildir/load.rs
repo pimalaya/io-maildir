@@ -10,7 +10,7 @@
 //! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -23,10 +23,8 @@
 
 use core::{error::Error, fmt};
 
-use io_free::{
-    fs::{FsError, path::FsKind},
-    io::Io,
-};
+use io_free::io::Io;
+use io_fs::{FsAsk, FsError, path::FsKind};
 
 use crate::{
     coroutine::{MaildirFsError, MaildirIo, at, is_kind},

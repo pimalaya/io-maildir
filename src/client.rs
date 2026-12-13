@@ -10,8 +10,8 @@
 //! resolving a mailbox name or reading options. An operation that may
 //! write a file of its own takes the [`MaildirUnique`] inputs it names
 //! that file after, drawn by the caller ([`MaildirUnique::draw`] under the
-//! `std` feature): io-free has no request for the wall clock, the process
-//! id or the host name.
+//! `std` feature): the io-free family has no request for the wall clock,
+//! the process id or the host name.
 //!
 //! ```rust,ignore
 //! use io_maildir::{
@@ -20,7 +20,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());

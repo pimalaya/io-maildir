@@ -245,7 +245,7 @@ fn an_unreadable_entry_among_three_is_returned_with_its_error() {
 fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
     use std::os::unix::fs::PermissionsExt;
 
-    use io_free::fs::FsError;
+    use io_fs::FsError;
 
     let dir = tempdir().unwrap();
     let root = dir.path();

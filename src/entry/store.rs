@@ -16,7 +16,7 @@
 //! };
 //!
 //! io_free::app! {
-//!     fs: io_free_hosts::fs::std;
+//!     fs: io_fs_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -120,7 +120,7 @@ pub struct MaildirEntryStoreOutput {
 /// again, once), then the message written into it, its bytes handed to
 /// the host without a copy, and a name taken in `subdir` fails the store
 /// with
-/// [`FsError::AlreadyExists`](io_free::fs::FsError::AlreadyExists)
+/// [`FsError::AlreadyExists`](io_fs::FsError::AlreadyExists)
 /// naming it, the file under `tmp/` removed. The name is probed just
 /// before the rename, which narrows but does not close the race with
 /// another process taking it. Each store needs a `unique` given to no

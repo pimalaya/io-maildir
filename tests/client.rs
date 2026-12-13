@@ -17,7 +17,7 @@ use core::{
 
 use alloc::{boxed::Box, vec::Vec};
 
-use io_free::fs::FsError;
+use io_fs::FsError;
 use io_maildir::{
     client::{MaildirRun, MaildirRunAsync, MaildirSession},
     flag::MaildirFlags,

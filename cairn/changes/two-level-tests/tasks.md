@@ -27,4 +27,4 @@ change: two-level-tests
 
 | Row | Covering repository and test |
 |---|---|
-| tests/client.rs `the_commands_run_as_futures` (F, deleted) | io-free tests/run_traits.rs `a_library_command_runs_on_an_async_catalogue` (itself an F row of io-free's inventory, moving to a host crate under ruling 11) |
+| tests/client.rs `the_commands_run_as_futures` (F, deleted) | io-random-std tests/random.rs `asynchronous::a_library_command_runs_on_an_async_catalogue` (moved out of io-free under ruling 11) |

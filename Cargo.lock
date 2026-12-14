@@ -213,12 +213,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#7a2e402a7fb061aa4d5c6fe41de114f6428fc1e4"
+source = "git+https://github.com/pimalaya/io-free?branch=master#0492a3abdaec6061af9433c20178429fd9d0c25c"
 
 [[package]]
 name = "io-fs"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-fs?branch=master#62e073f6cd772ee7f61fb09828a9cfd43d451e22"
+source = "git+https://github.com/pimalaya/io-fs?branch=master#4fc8fb2c280387ffc8ac1200f156ea664e6a8c41"
 dependencies = [
  "io-free",
 ]
@@ -226,7 +226,7 @@ dependencies = [
 [[package]]
 name = "io-fs-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-fs-std?branch=master#9cb244b9cbf02b97d14b1b481a9aac84edaf6f9a"
+source = "git+https://github.com/pimalaya/io-fs-std?branch=master#e678e6e5963d61741ac46438ca172adae9c8667a"
 dependencies = [
  "io-free",
  "io-fs",

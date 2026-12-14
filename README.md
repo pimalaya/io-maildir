@@ -43,6 +43,7 @@ Maildir is a de-facto format rather than an RFC, so this library implements it a
 An application declares its catalogue once with io-free's `app!`, its filesystem module from [io-fs-std](https://github.com/pimalaya/io-fs-std) or its own, then calls the commands of `MaildirRun` on it, lending them the `MaildirSession` of its store:
 
 ```rust,ignore
+use io_free::app;
 use io_maildir::{
     client::{MaildirRun, MaildirSession},
     entry::MaildirUnique,
@@ -50,7 +51,7 @@ use io_maildir::{
     maildir::MaildirSubdir,
 };
 
-io_free::app! {
+app! {
     fs: io_fs_std;
 }
 

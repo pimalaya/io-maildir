@@ -1,13 +1,13 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
-//! [`script`] and [`run`] answer a coroutine from a script: each request
-//! it asks must be the next step, compared whole, and gets the step's
-//! reply. [`tree`] answers from an in-memory tree instead, the next one
-//! each time a directory is read again, acknowledging every change: for
-//! tests about what a coroutine finds rather than the order it asks.
-//!
-//! [`fs`] is the filesystem module of a test catalogue, answering each
-//! request with a function.
+//! The one hand driver of the crate's tests: each resumes a coroutine
+//! from the test and answers each request in process, with no catalogue
+//! and no host. [`script`] and [`run`] answer from a script: each
+//! request it asks must be the next step, compared whole, and gets the
+//! step's reply. [`tree`] answers from an in-memory tree instead, the
+//! next one each time a directory is read again, acknowledging every
+//! change: for tests about what a coroutine finds rather than the order
+//! it asks.
 
 #![allow(dead_code)]
 
@@ -407,58 +407,4 @@ pub fn unique() -> MaildirUnique {
         counter: 4,
         hostname: "host".into(),
     }
-}
-
-/// The filesystem module of a test catalogue.
-pub mod fs {
-    use alloc::{boxed::Box, vec::Vec};
-
-    use io_free::{
-        app::{self, Serve, ServeAsync},
-        buffer::HostBuffers,
-        pump::Answer,
-    };
-    use io_fs::{Fs, FsSlot, FsYield};
-
-    use crate::scripted::{Ask, Reply, ask_of, output_of};
-
-    /// Answers each request with [`Self::answer`], telling every request.
-    pub struct ScriptedFs {
-        /// How each request is answered: by a failure of the test until
-        /// set.
-        pub answer: Box<dyn FnMut(&Ask) -> Reply + Send>,
-        /// Every request, in order.
-        pub asks: Vec<Ask>,
-    }
-
-    impl app::Module<'_> for ScriptedFs {
-        type Vocab = Fs;
-        type View = ();
-
-        fn new((): ()) -> Self {
-            Self {
-                answer: Box::new(|ask| panic!("unexpected {ask:?}")),
-                asks: Vec::new(),
-            }
-        }
-    }
-
-    impl<V: app::Slot<FsSlot, Vocab = Fs>> Serve<Fs, V> for ScriptedFs {
-        fn serve<B: HostBuffers>(&mut self, ask: FsYield, answer: Answer<'_, V, B>) {
-            let ask = ask_of(ask);
-            let reply = (self.answer)(&ask);
-            answer.reply(<V as app::Slot<FsSlot>>::reply(output_of(&ask, reply)));
-            self.asks.push(ask);
-        }
-    }
-
-    impl<V: app::Slot<FsSlot, Vocab = Fs>> ServeAsync<Fs, V> for ScriptedFs {
-        async fn serve<B: HostBuffers>(&mut self, ask: FsYield, answer: Answer<'_, V, B>) {
-            Serve::serve(self, ask, answer)
-        }
-    }
-
-    pub type Module<'a> = ScriptedFs;
-
-    pub type Slot = FsSlot;
 }

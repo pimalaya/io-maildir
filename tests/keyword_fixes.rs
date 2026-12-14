@@ -8,14 +8,11 @@
 
 mod on_disk;
 
-use std::{collections::BTreeMap, path::Path};
-
 use io_maildir::{
     client::MaildirRun,
     entry::MaildirUnique,
-    entry::{MaildirEntry, headers::extract_keywords_header},
     entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
-    flag::{KeywordHeader, MaildirFlag, MaildirFlags},
+    flag::{MaildirFlag, MaildirFlags},
     maildir::{Maildir, MaildirSubdir},
     path::MaildirFsPath,
 };
@@ -189,138 +186,6 @@ fn normal_keyword_round_trips_via_dovecot() {
         dovecot_keywords(&mut disk, &inbox, &id),
         vec!["Important".to_string()],
     );
-}
-
-#[test]
-fn normal_keyword_round_trips_via_header() {
-    let _ = env_logger::try_init();
-    let dir = tempdir().unwrap();
-    let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
-
-    let mut disk = OnDisk::new(root);
-    disk.session.options.keywords_header = Some(KeywordHeader::XKeywords);
-    let inbox = setup(&mut disk);
-
-    let MaildirEntryStoreOutput { id, .. } = disk
-        .app
-        .maildir_entry_store(
-            &disk.session,
-            &inbox,
-            MaildirSubdir::Cur,
-            &MaildirFlags::from_iter([MaildirFlag::keyword("Important")]),
-            eml("hdr"),
-            MaildirUnique::draw(),
-        )
-        .expect("store");
-
-    let MaildirEntryLocateOutput { path, .. } =
-        disk.app.maildir_entry_locate(&inbox, &id).expect("locate");
-    let entry = MaildirEntry::from_path(path);
-    let msg = disk
-        .app
-        .maildir_entry_read(&disk.session, &inbox, &entry)
-        .expect("read");
-    let kws = extract_keywords_header(msg.contents(), KeywordHeader::XKeywords);
-    assert_eq!(kws, vec!["Important".to_string()]);
-}
-
-#[test]
-fn keyword_with_separator_is_dropped_not_corrupted() {
-    let _ = env_logger::try_init();
-    let dir = tempdir().unwrap();
-    let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
-
-    let mut disk = OnDisk::new(root);
-    disk.session.options.keywords_header = Some(KeywordHeader::XKeywords);
-    let inbox = setup(&mut disk);
-
-    let MaildirEntryStoreOutput { id, .. } = disk
-        .app
-        .maildir_entry_store(
-            &disk.session,
-            &inbox,
-            MaildirSubdir::Cur,
-            &MaildirFlags::from_iter([MaildirFlag::keyword("Foo,Bar")]),
-            eml("sep"),
-            MaildirUnique::draw(),
-        )
-        .expect("store");
-
-    let MaildirEntryLocateOutput { path, .. } =
-        disk.app.maildir_entry_locate(&inbox, &id).expect("locate");
-    let entry = MaildirEntry::from_path(path);
-    let msg = disk
-        .app
-        .maildir_entry_read(&disk.session, &inbox, &entry)
-        .expect("read");
-    let kws = extract_keywords_header(msg.contents(), KeywordHeader::XKeywords);
-
-    assert!(
-        !kws.iter().any(|k| k == "Foo"),
-        "no corrupted `Foo` fragment should appear",
-    );
-    assert!(
-        !kws.iter().any(|k| k == "Bar"),
-        "no corrupted `Bar` fragment should appear",
-    );
-    assert!(
-        kws.is_empty(),
-        "the corruptible keyword should be dropped entirely, got {kws:?}",
-    );
-
-    let MaildirEntryLocateOutput {
-        path: final_path, ..
-    } = disk
-        .app
-        .maildir_entry_locate(&inbox, &id)
-        .expect("still located");
-    assert!(Path::new(final_path.as_str()).is_file());
-}
-
-/// A dovecot `,S=<size>,W=<vsize>` extension lives in the unique part,
-/// before the info section, so it is never a flag.
-#[test]
-fn size_extensions_are_not_flags() {
-    let no_info = MaildirEntry::from_path("/x/new/1614632942.M123P456.host,S=1234,W=1256");
-    let flags = MaildirFlags::from(&no_info);
-    assert!(
-        flags.is_empty(),
-        "an entry with no info section has no flags, got {:?}",
-        flags.to_string(),
-    );
-
-    let no_comma = MaildirEntry::from_path("/x/new/1614632942.M123P456.host");
-    assert!(MaildirFlags::from(&no_comma).is_empty());
-
-    let with_info = MaildirEntry::from_path("/x/cur/1614632942.M123P456.host,S=1234,W=1256:2,Sa");
-    let flags = MaildirFlags::from(&with_info);
-    assert!(flags.contains(&MaildirFlag::Seen), "Seen must parse");
-    assert_eq!(
-        flags.to_string(),
-        "Sa",
-        "the dovecot slot letter must survive beside the named flag",
-    );
-}
-
-/// Same rule for the dovecot-resolving reader, or a lowercase letter of
-/// the unique part could resolve into a keyword the message never had.
-#[test]
-fn size_extensions_do_not_resolve_as_dovecot_keywords() {
-    let table = BTreeMap::from([('a', "NonJunk".to_string()), ('w', "Work".to_string())]);
-
-    let no_info = MaildirEntry::from_path("/x/new/1614632942.M123P456.host,a");
-    let resolved = MaildirFlags::with_dovecot(&no_info, &table);
-    assert!(
-        resolved.is_empty(),
-        "no info section means no keywords, got {resolved:?}",
-    );
-
-    let with_info = MaildirEntry::from_path("/x/cur/1614632942.M123P456.host:2,Sa");
-    let resolved: Vec<String> = MaildirFlags::with_dovecot(&with_info, &table)
-        .iter()
-        .filter_map(|f| f.as_keyword().map(str::to_string))
-        .collect();
-    assert_eq!(resolved, vec!["NonJunk".to_string()]);
 }
 
 /// Removing a keyword the sidecar never named used to mint a slot for

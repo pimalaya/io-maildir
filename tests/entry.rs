@@ -1,25 +1,10 @@
 //! # Entries
 //!
-//! Each entry coroutine run on the scripted host, and the keyword headers
-//! an entry carries.
+//! Each entry coroutine, driven by hand.
 
 extern crate alloc;
 
 mod scripted;
-
-#[cfg(feature = "std")]
-mod unique {
-    use io_maildir::entry::MaildirUnique;
-
-    #[test]
-    fn two_draws_never_share_a_counter() {
-        let first = MaildirUnique::draw();
-        let second = MaildirUnique::draw();
-
-        assert_ne!(first.counter, second.counter);
-        assert_eq!(first.pid, second.pid);
-    }
-}
 
 mod copy {
     use core::fmt;
@@ -263,86 +248,6 @@ mod delete {
     }
 }
 
-mod headers {
-    use io_maildir::{entry::headers::*, flag::KeywordHeader};
-
-    #[test]
-    fn extract_x_keywords_comma_separated() {
-        let msg = b"From: a@b\r\nX-Keywords: Work, Personal,Urgent\r\n\r\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
-        assert_eq!(kws, vec!["Work", "Personal", "Urgent"]);
-    }
-
-    #[test]
-    fn extract_x_label_space_separated() {
-        let msg = b"X-Label: work personal urgent\n\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XLabel);
-        assert_eq!(kws, vec!["work", "personal", "urgent"]);
-    }
-
-    #[test]
-    fn extract_handles_line_folding() {
-        let msg = b"X-Keywords: Work,\r\n    Personal,\r\n\tUrgent\r\n\r\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
-        assert_eq!(kws, vec!["Work", "Personal", "Urgent"]);
-    }
-
-    #[test]
-    fn extract_missing_header() {
-        let msg = b"From: a@b\r\n\r\nbody";
-        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
-        assert!(kws.is_empty());
-    }
-
-    #[test]
-    fn strip_removes_named_headers() {
-        let msg = b"From: a@b\r\nX-Mozilla-Status: 0001\r\nDate: now\r\n\r\nbody";
-        let out = strip_headers(msg, &["X-Mozilla-Status"]);
-        assert_eq!(out, b"From: a@b\r\nDate: now\r\n\r\nbody");
-    }
-
-    #[test]
-    fn strip_removes_folded_continuations() {
-        let msg = b"From: a@b\r\nX-Keywords: Work,\r\n    Personal\r\nDate: now\r\n\r\nbody";
-        let out = strip_headers(msg, &["X-Keywords"]);
-        assert_eq!(out, b"From: a@b\r\nDate: now\r\n\r\nbody");
-    }
-
-    #[test]
-    fn strip_case_insensitive() {
-        let msg = b"x-keywords: Work\r\n\r\nbody";
-        let out = strip_headers(msg, &["X-Keywords"]);
-        assert_eq!(out, b"\r\nbody");
-    }
-
-    #[test]
-    fn inject_after_date_header() {
-        let msg = b"From: a@b\r\nDate: now\r\nSubject: hi\r\n\r\nbody";
-        let out = inject_header(msg, "X-Keywords", "Work, Personal");
-        assert_eq!(
-            out,
-            b"From: a@b\r\nDate: now\r\nX-Keywords: Work, Personal\r\nSubject: hi\r\n\r\nbody"
-        );
-    }
-
-    #[test]
-    fn inject_without_date_prepends() {
-        let msg = b"From: a@b\r\nSubject: hi\r\n\r\nbody";
-        let out = inject_header(msg, "X-Keywords", "Work");
-        assert_eq!(
-            out,
-            b"X-Keywords: Work\r\nFrom: a@b\r\nSubject: hi\r\n\r\nbody"
-        );
-    }
-
-    #[test]
-    fn inject_lf_message_keeps_lf() {
-        let msg = b"Date: now\n\nbody";
-        let out = inject_header(msg, "X-Keywords", "Work");
-        assert_eq!(out, b"Date: now\nX-Keywords: Work\n\nbody");
-    }
-}
-
 mod list {
     use alloc::{
         collections::BTreeSet,
@@ -444,7 +349,7 @@ mod locate {
     use alloc::vec::Vec;
 
     use io_free::io::Io;
-    use io_fs::{Fs, dir::FsDirEntry, path::FsKind};
+    use io_fs::{Fs, FsError, dir::FsDirEntry, path::FsKind};
     use io_maildir::{
         entry::locate::*,
         flag::MaildirFlag,
@@ -672,9 +577,7 @@ mod locate {
             kind: MISSING,
             link: true,
         };
-        let mut steps: Vec<Step> = probes("abc")
-            .map(|ask| ask.fail(io_fs::FsError::NotFound))
-            .into();
+        let mut steps: Vec<Step> = probes("abc").map(|ask| ask.fail(FsError::NotFound)).into();
         steps.push(Ask::dir_read("root/new").then(entries(&[])));
         steps.push(Ask::dir_read("root/cur").then(Reply::Entries(vec![link])));
 
@@ -914,8 +817,6 @@ mod read {
 mod store {
     use core::fmt;
 
-    use alloc::string::ToString;
-
     use io_free::io::Io;
     use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{
@@ -1042,7 +943,7 @@ mod store {
         let options = MaildirOptions::default();
         let unique = unique();
         let subdir = MaildirSubdir::New;
-        let contents = alloc::vec![b'x'; 4096];
+        let contents = vec![b'x'; 4096];
         let given = contents.as_ptr();
         let coroutine =
             maildir_entry_store(IO, &maildir, subdir, &flags, contents, &options, &unique);
@@ -1200,49 +1101,6 @@ mod store {
 
         assert_eq!(script(coroutine, &steps).unwrap().path.as_str(), tmp);
     }
-
-    /// Stores a seen entry in `maildir` from the host `hostname`, every
-    /// other input fixed, returning the name it was given.
-    fn store(maildir: Maildir, hostname: &str) -> String {
-        let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-        let options = MaildirOptions::default();
-        let mut unique = unique();
-        unique.hostname = hostname.into();
-        let subdir = MaildirSubdir::Cur;
-        let coroutine =
-            maildir_entry_store(IO, &maildir, subdir, &seen, Vec::new(), &options, &unique);
-
-        let run = tree(coroutine, &[&[]]);
-        let out = run.output.unwrap();
-        out.path.file_name().unwrap().to_string()
-    }
-
-    #[test]
-    fn the_name_is_made_of_the_answers_alone() {
-        assert_eq!(store(maildir(), "host"), "1.#4M2P3.host:2,S");
-        assert_eq!(store(maildir(), "host"), "1.#4M2P3.host:2,S");
-    }
-
-    #[test]
-    fn the_name_takes_the_separator_of_its_maildir() {
-        let mut maildir = maildir();
-        maildir.separator = ';';
-
-        assert_eq!(store(maildir, "host"), "1.#4M2P3.host;2,S");
-    }
-
-    #[test]
-    fn a_hostname_adds_no_path_segment_nor_info_section_to_the_name() {
-        let name = store(maildir(), "mail/host:25\0x");
-        assert_eq!(name, "1.#4M2P3.mail\\057host\\07225\\000x:2,S");
-
-        let mut maildir = maildir();
-        maildir.separator = ';';
-
-        let name = store(maildir, "mail/host:25\0x;y\\z");
-        assert_eq!(name, "1.#4M2P3.mail_host_25_x_y_z;2,S");
-    }
-
     #[test]
     fn a_keyword_file_and_its_entry_share_a_name_in_turn() {
         let tmp = "root/tmp/1.#4M2P3.host";

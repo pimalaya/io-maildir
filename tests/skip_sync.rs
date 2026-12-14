@@ -59,7 +59,9 @@ mod unsynced {
 
 /// A catalogue whose fs module acknowledges the flushes without flushing.
 mod skipping {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         fs: crate::unsynced;
     }
 }

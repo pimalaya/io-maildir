@@ -113,24 +113,3 @@ fn a_name_is_split_at_the_separator_of_its_store_alone() {
     let entries = colon.app.maildir_entry_list(&inbox).unwrap();
     assert_eq!(entries.first().unwrap().id(), Some("1.host;2,S"));
 }
-
-#[cfg(unix)]
-#[test]
-fn a_store_off_the_colon_takes_no_backslash_nor_colon_in_a_name() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let (mut disk, inbox, _) = store_at(root, ';');
-    fs::write(root.join("inbox/cur/a\\b;2,S"), b"\r\n").unwrap();
-
-    assert!(
-        disk.app
-            .maildir_create(&disk.session, "inbox\\cur")
-            .is_err()
-    );
-    assert!(disk.app.maildir_load(&disk.session, "..\\inbox").is_err());
-    assert!(disk.app.maildir_entry_locate(&inbox, "a\\b").is_err());
-    assert_eq!(names(root, "").len(), 2);
-
-    let (mut disk, inbox, _) = store_at(root, ':');
-    assert!(disk.app.maildir_entry_locate(&inbox, "a\\b;2,S").is_ok());
-}

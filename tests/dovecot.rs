@@ -1,7 +1,7 @@
 //! # Dovecot keywords
 //!
-//! The dovecot-keywords table: its text format, and the load and store
-//! coroutines run on the scripted host.
+//! The load and store coroutines of the dovecot-keywords table, driven
+//! by hand.
 
 extern crate alloc;
 
@@ -9,12 +9,12 @@ mod scripted;
 
 mod load {
     use io_free::io::Io;
-    use io_fs::path::FsKind;
+    use io_fs::{Fs, FsError, path::FsKind};
     use io_maildir::{dovecot::load::*, maildir::Maildir};
 
     use crate::scripted::*;
 
-    const IO: Io<io_fs::Fs> = Io::new();
+    const IO: Io<Fs> = Io::new();
 
     fn maildir() -> Maildir {
         Maildir::from_path("root")
@@ -23,7 +23,7 @@ mod load {
     #[test]
     fn missing_file_returns_empty_table() {
         let maildir = maildir();
-        let steps = [Ask::meta("root/dovecot-keywords").fail(io_fs::FsError::NotFound)];
+        let steps = [Ask::meta("root/dovecot-keywords").fail(FsError::NotFound)];
         let table = script(maildir_dovecot_load(IO, &maildir), &steps).unwrap();
         assert!(table.is_empty());
     }
@@ -286,109 +286,5 @@ mod store {
         let coroutine = maildir_dovecot_store(IO, &maildir, &table, &unique);
         let err = script(coroutine, &steps).unwrap_err();
         assert!(matches!(err, MaildirDovecotStoreError::Fs(err) if err.is_interrupted()));
-    }
-}
-
-mod utils {
-    use alloc::collections::BTreeMap;
-
-    use io_maildir::dovecot::utils::*;
-
-    #[test]
-    fn parse_dovecot_table_basic() {
-        let text = "0 Important\n1 Work\n2 Personal\n";
-        let table = parse_dovecot_keywords(text);
-        assert_eq!(table.get(&'a'), Some(&"Important".to_string()));
-        assert_eq!(table.get(&'b'), Some(&"Work".to_string()));
-        assert_eq!(table.get(&'c'), Some(&"Personal".to_string()));
-    }
-
-    #[test]
-    fn parse_dovecot_table_with_gaps() {
-        let text = "0 Important\n\n3 Work\n";
-        let table = parse_dovecot_keywords(text);
-        assert_eq!(table.get(&'a'), Some(&"Important".to_string()));
-        assert_eq!(table.get(&'d'), Some(&"Work".to_string()));
-        assert!(!table.contains_key(&'b'));
-    }
-
-    #[test]
-    fn parse_dovecot_table_drops_overflow() {
-        let text = "26 ShouldBeIgnored\n0 Ok\n";
-        let table = parse_dovecot_keywords(text);
-        assert_eq!(table.get(&'a'), Some(&"Ok".to_string()));
-        assert_eq!(table.len(), 1);
-    }
-
-    #[test]
-    fn serialize_dovecot_table_deterministic() {
-        let mut table = BTreeMap::new();
-        table.insert('b', "Work".to_string());
-        table.insert('a', "Important".to_string());
-        assert_eq!(serialize_dovecot_keywords(&table), "0 Important\n1 Work\n");
-    }
-
-    #[test]
-    fn allocate_returns_existing_slot() {
-        let mut table = BTreeMap::new();
-        table.insert('a', "Work".to_string());
-        assert_eq!(allocate_keyword_slot(&mut table, "Work"), Some('a'));
-        assert_eq!(table.len(), 1);
-    }
-
-    #[test]
-    fn a_name_is_found_whatever_its_case() {
-        let mut table = BTreeMap::new();
-        table.insert('a', "$Forwarded".to_string());
-
-        assert_eq!(keyword_slot(&table, "$forwarded"), Some('a'));
-        assert_eq!(allocate_keyword_slot(&mut table, "$FORWARDED"), Some('a'));
-        assert_eq!(table.len(), 1);
-    }
-
-    #[test]
-    fn allocate_picks_lowest_free_slot() {
-        let mut table = BTreeMap::new();
-        table.insert('a', "Work".to_string());
-        table.insert('c', "Personal".to_string());
-        assert_eq!(allocate_keyword_slot(&mut table, "New"), Some('b'));
-    }
-
-    #[test]
-    fn allocate_refuses_a_keyword_that_would_not_read_back() {
-        let mut table = BTreeMap::new();
-        table.insert('a', "Work".to_string());
-
-        for keyword in [
-            "", " ", " x", "x ", "x\n0 y", "x\r\ny", "x\ty", "x\0", "x\u{85}y",
-        ] {
-            assert_eq!(allocate_keyword_slot(&mut table, keyword), None);
-        }
-
-        assert_eq!(serialize_dovecot_keywords(&table), "0 Work\n");
-        assert_eq!(allocate_keyword_slot(&mut table, "Project X"), Some('b'));
-    }
-
-    #[test]
-    fn allocate_returns_the_slot_of_a_name_the_file_already_holds() {
-        let mut table = parse_dovecot_keywords("0 odd\tname\n");
-        assert_eq!(allocate_keyword_slot(&mut table, "odd\tname"), Some('a'));
-    }
-
-    #[test]
-    fn serialize_skips_a_name_holding_a_line_break() {
-        let mut table = BTreeMap::new();
-        table.insert('a', "x\n0 y".to_string());
-        table.insert('b', "Work".to_string());
-        assert_eq!(serialize_dovecot_keywords(&table), "1 Work\n");
-    }
-
-    #[test]
-    fn allocate_returns_none_when_full() {
-        let mut table = BTreeMap::new();
-        for n in 0..26 {
-            table.insert((b'a' + n) as char, format!("k{n}"));
-        }
-        assert_eq!(allocate_keyword_slot(&mut table, "extra"), None);
     }
 }

@@ -5,9 +5,10 @@
 
 #![allow(dead_code)]
 
+use io_free::app;
 use io_maildir::{client::MaildirSession, path::MaildirFsPath};
 
-io_free::app! {
+app! {
     fs: io_fs_std;
 }
 

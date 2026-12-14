@@ -9,10 +9,7 @@ mod on_disk;
 use std::{error::Error, fs, path::Path};
 
 use io_maildir::{
-    client::MaildirRun,
-    entry::MaildirUnique,
-    flag::{MaildirFlag, MaildirFlags},
-    maildir::MaildirSubdir,
+    client::MaildirRun, entry::MaildirUnique, flag::MaildirFlag, maildir::MaildirSubdir,
 };
 use tempfile::tempdir;
 
@@ -57,39 +54,6 @@ fn names(disk: &mut OnDisk) -> Vec<String> {
                 .to_owned()
         })
         .collect()
-}
-
-#[test]
-fn deleting_or_renaming_the_root_leaves_the_store_whole() {
-    for maildirpp in [false, true] {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("store");
-        maildir_at(&root);
-        maildir_at(&root.join("Work"));
-        maildir_at(&root.join(".Sent"));
-        fs::write(root.join("cur/1.host:2,S"), b"Subject: a\r\n\r\n").unwrap();
-
-        let mut disk = disk(&root);
-        disk.session.store.maildirpp = maildirpp;
-
-        for name in ["", ".", "./", "Work/.."] {
-            assert!(
-                disk.app.maildir_delete(&disk.session, name).is_err(),
-                "{name}"
-            );
-            assert!(
-                disk.app
-                    .maildir_rename(&disk.session, name, "Moved")
-                    .is_err(),
-                "{name}"
-            );
-        }
-
-        assert!(root.join("cur/1.host:2,S").is_file());
-        assert!(root.join("Work/cur").is_dir());
-        assert!(root.join(".Sent/cur").is_dir());
-        assert!(dir.path().join("store").is_dir());
-    }
 }
 
 #[test]
@@ -170,11 +134,13 @@ fn a_copy_without_dovecot_keywords_keeps_the_letters() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_back_to_an_ancestor_lists_nothing_twice() {
+    use std::os::unix::fs::symlink;
+
     let dir = tempdir().unwrap();
     let root = dir.path().join("store");
     maildir_at(&root.join("Work"));
-    std::os::unix::fs::symlink(&root, root.join("Loop")).unwrap();
-    std::os::unix::fs::symlink(root.join("Work"), root.join("Work/Again")).unwrap();
+    symlink(&root, root.join("Loop")).unwrap();
+    symlink(root.join("Work"), root.join("Work/Again")).unwrap();
 
     let mut disk = disk(&root);
     assert_eq!(names(&mut disk), ["Work"]);
@@ -281,39 +247,7 @@ fn a_folder_whose_mode_forbids_reading_is_returned_with_its_error() {
     assert!(error.contains("Locked"), "{error}");
 }
 
-#[test]
-fn a_flag_write_keeps_an_experimental_info_section() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    maildir_at(root);
-    let name = "1.host:1,experimental";
-    fs::write(root.join("cur").join(name), b"Subject: a\r\n\r\n").unwrap();
-
-    let mut disk = disk(root);
-    let maildir = disk.app.maildir_load(&disk.session, "").unwrap();
-    let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-
-    assert!(
-        disk.app
-            .maildir_flags_add(
-                &disk.session,
-                &maildir,
-                "1.host",
-                &seen,
-                MaildirUnique::draw()
-            )
-            .is_err()
-    );
-    assert!(
-        disk.app
-            .maildir_entry_get(&disk.session, &maildir, "1.host")
-            .unwrap()
-            .flags()
-            .is_empty()
-    );
-    assert!(root.join("cur").join(name).is_file());
-}
-
+#[cfg(unix)]
 #[test]
 fn loading_an_unsearchable_folder_names_the_permission_error() {
     use std::os::unix::fs::PermissionsExt;

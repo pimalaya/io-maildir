@@ -57,85 +57,6 @@ fn clash(err: MaildirClientError) -> MaildirFsError {
     }
 }
 
-#[test]
-fn a_unique_given_twice_never_replaces_the_first_delivery() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    maildir_at(root);
-
-    let mut disk = OnDisk::new(root.to_string_lossy().into_owned());
-    let maildir = disk.app.maildir_load(&disk.session, "").unwrap();
-    let flags = MaildirFlags::default();
-    let subdir = MaildirSubdir::New;
-
-    let first = disk.app.maildir_entry_store(
-        &disk.session,
-        &maildir,
-        subdir.clone(),
-        &flags,
-        b"first".to_vec(),
-        repeated(),
-    );
-    let first = first.unwrap();
-    let second = disk.app.maildir_entry_store(
-        &disk.session,
-        &maildir,
-        subdir,
-        &flags,
-        b"second".to_vec(),
-        repeated(),
-    );
-
-    let err = clash(second.unwrap_err());
-    assert!(matches!(err.err, FsError::AlreadyExists), "{err:?}");
-    assert_eq!(err.path, first.path);
-    assert_eq!(names(&root.join("new")), [first.id]);
-    assert_eq!(fs::read(first.path.as_str()).unwrap(), b"first");
-    assert!(names(&root.join("tmp")).is_empty());
-}
-
-#[test]
-fn a_copy_or_a_move_onto_a_name_taken_fails_and_keeps_both() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    maildir_at(&root.join("A"));
-    maildir_at(&root.join("B"));
-    fs::write(root.join("A/cur/1.src:2,S"), b"source").unwrap();
-
-    let mut disk = OnDisk::new(root.to_string_lossy().into_owned());
-    let a = disk.app.maildir_load(&disk.session, "A").unwrap();
-    let b = disk.app.maildir_load(&disk.session, "B").unwrap();
-    let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    let subdir = MaildirSubdir::Cur;
-    let stored = disk.app.maildir_entry_store(
-        &disk.session,
-        &b,
-        subdir,
-        &seen,
-        b"target".to_vec(),
-        repeated(),
-    );
-    let stored = stored.unwrap();
-
-    let copied = disk
-        .app
-        .maildir_entry_copy(&disk.session, "1.src", &a, &b, None, repeated());
-    let err = clash(copied.unwrap_err());
-    assert!(matches!(err.err, FsError::AlreadyExists), "{err:?}");
-    assert_eq!(err.path, stored.path);
-
-    let moved = disk
-        .app
-        .maildir_entry_move(&disk.session, "1.src", &a, &b, None, repeated());
-    let err = clash(moved.unwrap_err());
-    assert!(matches!(err.err, FsError::AlreadyExists), "{err:?}");
-    assert_eq!(err.path, stored.path);
-
-    assert_eq!(fs::read(stored.path.as_str()).unwrap(), b"target");
-    assert_eq!(fs::read(root.join("A/cur/1.src:2,S")).unwrap(), b"source");
-    assert!(names(&root.join("B/tmp")).is_empty());
-}
-
 #[cfg(unix)]
 #[test]
 fn a_transfer_of_unnamed_letters_reads_no_target_keyword_file() {
@@ -286,4 +207,33 @@ fn a_delivery_failing_at_its_rename_leaves_tmp_empty() {
     );
     assert_eq!(fs::read(stored.unwrap().path.as_str()).unwrap(), b"target");
     assert_eq!(fs::read(root.join("A/cur/1.src:2,S")).unwrap(), b"source");
+}
+
+#[test]
+fn a_tmp_file_already_there_fails_the_delivery_naming_it() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    maildir_at(root);
+    let tmp = root.join("tmp/1.#4M2P3.host");
+    fs::write(&tmp, b"first").unwrap();
+
+    let mut disk = OnDisk::new(root.to_string_lossy().into_owned());
+    let maildir = disk.app.maildir_load(&disk.session, "").unwrap();
+    let err = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &maildir,
+            MaildirSubdir::New,
+            &MaildirFlags::default(),
+            b"second".to_vec(),
+            repeated(),
+        )
+        .unwrap_err();
+
+    let err = clash(err);
+    assert!(matches!(err.err, FsError::AlreadyExists), "{err:?}");
+    assert_eq!(Path::new(err.path.as_str()), tmp);
+    assert_eq!(fs::read(&tmp).unwrap(), b"first");
+    assert!(names(&root.join("new")).is_empty());
 }

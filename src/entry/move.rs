@@ -18,12 +18,13 @@
 //! ```rust,no_run
 //! # #[cfg(all(feature = "client", feature = "std"))]
 //! # {
+//! use io_free::app;
 //! use io_maildir::{
 //!     client::{MaildirRun, MaildirSession},
 //!     entry::MaildirUnique,
 //! };
 //!
-//! io_free::app! {
+//! app! {
 //!     fs: io_fs_std;
 //! }
 //!

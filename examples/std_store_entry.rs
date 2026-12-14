@@ -9,6 +9,7 @@
 //! cargo run --example std_store_entry
 //! ```
 
+use io_free::app;
 use io_maildir::{
     client::{MaildirRun, MaildirSession},
     entry::{MaildirUnique, store::MaildirEntryStoreOutput},
@@ -18,7 +19,7 @@ use io_maildir::{
 };
 use tempfile::tempdir;
 
-io_free::app! {
+app! {
     fs: io_fs_std;
 }
 

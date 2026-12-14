@@ -389,12 +389,171 @@ impl fmt::Display for KeywordHeader {
 
 #[cfg(test)]
 mod tests {
-    use crate::flag::has_foreign_info;
+    use alloc::{
+        collections::BTreeMap,
+        string::{String, ToString},
+        vec::Vec,
+    };
+
+    use crate::{
+        entry::MaildirEntry,
+        flag::{KeywordHeader, MaildirFlag, MaildirFlags, has_foreign_info},
+    };
 
     #[test]
     fn an_experimental_info_section_is_foreign() {
         assert!(has_foreign_info("1700000008.M8P8.host:1,experimental", ':'));
         assert!(!has_foreign_info("1700000008.M8P8.host:2,S", ':'));
         assert!(!has_foreign_info("1700000008.M8P8.host", ':'));
+    }
+
+    fn path(name: &str) -> MaildirEntry {
+        MaildirEntry::from_path(name)
+    }
+
+    fn keywords(flags: &MaildirFlags) -> Vec<&str> {
+        flags.iter().filter_map(MaildirFlag::as_keyword).collect()
+    }
+
+    #[test]
+    fn an_experimental_info_section_carries_no_flag() {
+        let table = BTreeMap::from_iter([('a', "$Important".to_string())]);
+        let path = path("/m/cur/1700000008.M8P8.host:1,experimental");
+
+        assert!(MaildirFlags::from(&path).is_empty());
+        assert!(MaildirFlags::with_dovecot(&path, &table).is_empty());
+    }
+
+    #[test]
+    fn the_info_section_starts_at_the_separator_of_the_entry() {
+        let mut entry = path("/m/cur/1700000008.M8P8.host;2,FS");
+        assert!(MaildirFlags::from(&entry).is_empty());
+        assert_eq!(entry.id(), Some("1700000008.M8P8.host;2,FS"));
+
+        entry.separator = ';';
+        assert_eq!(MaildirFlags::from(&entry).to_string(), "FS");
+        assert_eq!(entry.id(), Some("1700000008.M8P8.host"));
+    }
+
+    #[test]
+    fn standard_letters_alone_without_a_table_or_a_header() {
+        let flags = MaildirFlags::with_keywords(
+            &path("/m/cur/1614632942.M1P2.host:2,FRS"),
+            b"X-Keywords: NonJunk\r\n\r\nbody",
+            &BTreeMap::new(),
+            None,
+        );
+
+        assert_eq!(flags.to_string(), "FRS");
+        assert!(keywords(&flags).is_empty());
+    }
+
+    #[test]
+    fn unknown_letters_are_dropped_without_a_table() {
+        let flags = MaildirFlags::with_keywords(
+            &path("/m/cur/1614632942.M1P2.host:2,Sab"),
+            b"",
+            &BTreeMap::new(),
+            None,
+        );
+
+        assert_eq!(flags.to_string(), "S");
+    }
+
+    #[test]
+    fn slot_letters_resolve_through_the_table() {
+        let table = BTreeMap::from([('a', "NonJunk".to_string()), ('b', "Later".to_string())]);
+        let flags = MaildirFlags::with_keywords(
+            &path("/m/cur/1614632942.M1P2.host:2,Sab"),
+            b"",
+            &table,
+            None,
+        );
+
+        assert_eq!(keywords(&flags), ["Later", "NonJunk"]);
+    }
+
+    #[test]
+    fn header_keywords_join_the_letters() {
+        let flags = MaildirFlags::with_keywords(
+            &path("/m/cur/1614632942.M1P2.host:2,S"),
+            b"X-Keywords: NonJunk, Work\r\n\r\nbody",
+            &BTreeMap::new(),
+            Some(KeywordHeader::XKeywords),
+        );
+
+        assert!(flags.iter().any(|flag| *flag == MaildirFlag::Seen));
+        assert_eq!(keywords(&flags), ["NonJunk", "Work"]);
+    }
+
+    #[test]
+    fn both_conventions_compose() {
+        let table = BTreeMap::from([('a', "NonJunk".to_string())]);
+        let flags = MaildirFlags::with_keywords(
+            &path("/m/cur/1614632942.M1P2.host:2,a"),
+            b"X-Label: work personal\r\n\r\nbody",
+            &table,
+            Some(KeywordHeader::XLabel),
+        );
+
+        assert_eq!(keywords(&flags), ["NonJunk", "personal", "work"]);
+    }
+
+    #[test]
+    fn a_size_extension_is_neither_a_letter_nor_a_slot() {
+        let table = BTreeMap::from([('a', "NonJunk".to_string())]);
+        let flags = MaildirFlags::with_keywords(
+            &path("/m/new/1614632942.M1P2.host,S=1234,W=1300"),
+            b"",
+            &table,
+            None,
+        );
+
+        assert!(flags.is_empty());
+    }
+
+    #[test]
+    fn size_extensions_are_not_flags() {
+        let no_info = MaildirEntry::from_path("/x/new/1614632942.M123P456.host,S=1234,W=1256");
+        let flags = MaildirFlags::from(&no_info);
+        assert!(
+            flags.is_empty(),
+            "an entry with no info section has no flags, got {:?}",
+            flags.to_string(),
+        );
+
+        let no_comma = MaildirEntry::from_path("/x/new/1614632942.M123P456.host");
+        assert!(MaildirFlags::from(&no_comma).is_empty());
+
+        let with_info =
+            MaildirEntry::from_path("/x/cur/1614632942.M123P456.host,S=1234,W=1256:2,Sa");
+        let flags = MaildirFlags::from(&with_info);
+        assert!(flags.contains(&MaildirFlag::Seen), "Seen must parse");
+        assert_eq!(
+            flags.to_string(),
+            "Sa",
+            "the dovecot slot letter must survive beside the named flag",
+        );
+    }
+
+    /// Same rule for the dovecot-resolving reader, or a lowercase letter of
+    /// the unique part could resolve into a keyword the message never had.
+    #[test]
+    fn size_extensions_do_not_resolve_as_dovecot_keywords() {
+        let table = BTreeMap::from([('a', "NonJunk".to_string()), ('w', "Work".to_string())]);
+
+        let no_info = MaildirEntry::from_path("/x/new/1614632942.M123P456.host,a");
+        let resolved = MaildirFlags::with_dovecot(&no_info, &table);
+        assert!(
+            resolved.is_empty(),
+            "no info section means no keywords, got {resolved:?}",
+        );
+
+        let with_info = MaildirEntry::from_path("/x/cur/1614632942.M123P456.host:2,Sa");
+        let resolved: Vec<String> = MaildirFlags::with_dovecot(&with_info, &table)
+            .iter()
+            .filter_map(|f| f.as_keyword().map(str::to_string))
+            .collect();
+        assert_eq!(resolved, vec!["NonJunk".to_string()]);
     }
 }

@@ -27,6 +27,8 @@ use core::{
 };
 
 use alloc::{string::String, vec::Vec};
+#[cfg(feature = "parser")]
+use mail_parser::{Message, MessageParser};
 
 use crate::{flag::MaildirFlags, maildir::SEPARATOR, path::MaildirFsPath};
 
@@ -72,6 +74,8 @@ impl MaildirUnique {
             time::{SystemTime, UNIX_EPOCH},
         };
 
+        use gethostname::gethostname;
+
         /// The count of inputs drawn by this process, every client
         /// included, so no two get the same counter.
         static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -82,7 +86,7 @@ impl MaildirUnique {
             time: time.unwrap_or_default(),
             pid: process::id(),
             counter: COUNTER.fetch_add(1, Ordering::Relaxed),
-            hostname: gethostname::gethostname().into_string().unwrap_or_default(),
+            hostname: gethostname().into_string().unwrap_or_default(),
         }
     }
 }
@@ -165,14 +169,14 @@ impl MaildirFullEntry {
 
     /// Parses the full message, headers and body, with mail-parser.
     #[cfg(feature = "parser")]
-    pub fn parsed(&self) -> Option<mail_parser::Message<'_>> {
-        mail_parser::MessageParser::new().parse(&self.contents)
+    pub fn parsed(&self) -> Option<Message<'_>> {
+        MessageParser::new().parse(&self.contents)
     }
 
     /// Parses only the minimal headers with mail-parser.
     #[cfg(feature = "parser")]
-    pub fn headers(&self) -> Option<mail_parser::Message<'_>> {
-        mail_parser::MessageParser::new()
+    pub fn headers(&self) -> Option<Message<'_>> {
+        MessageParser::new()
             .with_minimal_headers()
             .parse(&self.contents)
     }
@@ -252,5 +256,53 @@ impl From<MaildirFsPath> for MaildirEntry {
 impl From<MaildirEntry> for MaildirFsPath {
     fn from(entry: MaildirEntry) -> Self {
         entry.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use crate::entry::{MaildirUnique, mint_id};
+
+    /// Fixed inputs of a name, every one distinct.
+    fn unique(hostname: &str) -> MaildirUnique {
+        MaildirUnique {
+            time: Duration::new(1, 2),
+            pid: 3,
+            counter: 4,
+            hostname: hostname.into(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn two_draws_never_share_a_counter() {
+        let first = MaildirUnique::draw();
+        let second = MaildirUnique::draw();
+
+        assert_ne!(first.counter, second.counter);
+        assert_eq!(first.pid, second.pid);
+    }
+
+    #[test]
+    fn the_name_is_made_of_the_answers_alone() {
+        assert_eq!(mint_id(&unique("host"), ':'), "1.#4M2P3.host");
+        assert_eq!(mint_id(&unique("host"), ':'), "1.#4M2P3.host");
+    }
+
+    #[test]
+    fn the_name_escapes_the_separator_of_its_maildir() {
+        assert_eq!(mint_id(&unique("a;b"), ':'), "1.#4M2P3.a;b");
+        assert_eq!(mint_id(&unique("a;b"), ';'), "1.#4M2P3.a_b");
+    }
+
+    #[test]
+    fn a_hostname_adds_no_path_segment_nor_info_section_to_the_name() {
+        let name = mint_id(&unique("mail/host:25\0x"), ':');
+        assert_eq!(name, "1.#4M2P3.mail\\057host\\07225\\000x");
+
+        let name = mint_id(&unique("mail/host:25\0x;y\\z"), ';');
+        assert_eq!(name, "1.#4M2P3.mail_host_25_x_y_z");
     }
 }

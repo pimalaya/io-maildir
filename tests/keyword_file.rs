@@ -45,28 +45,6 @@ fn names(root: &Path, subdir: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_new_keyword_keeps_the_lines_beyond_the_letters() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let (mut disk, maildir) = store_with(root, b"0 $Junk\n26 Beyond\n30 Far\n");
-
-    disk.app
-        .maildir_entry_store(
-            &disk.session,
-            &maildir,
-            MaildirSubdir::Cur,
-            &keyword("Work"),
-            b"\r\n".to_vec(),
-            MaildirUnique::draw(),
-        )
-        .unwrap();
-
-    let table = fs::read_to_string(root.join("dovecot-keywords")).unwrap();
-    assert_eq!(table, "0 $Junk\n26 Beyond\n30 Far\n1 Work\n");
-    assert!(names(root, "tmp").is_empty());
-}
-
-#[test]
 fn a_file_that_does_not_parse_is_not_rewritten() {
     let files: [&[u8]; 2] = [b"0 \xff\xfe\n", b"0 $Junk\nnot a slot\n"];
 
@@ -98,21 +76,6 @@ fn a_file_that_does_not_parse_is_not_rewritten() {
         assert_eq!(names(root, "cur"), ["1.host:2,a"]);
         assert!(names(root, "tmp").is_empty());
     }
-}
-
-#[test]
-fn a_file_holding_a_stray_line_still_names_its_keywords() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let (mut disk, maildir) = store_with(root, b"0 $Junk\nnot a slot\n");
-    fs::write(root.join("cur/1.host:2,a"), b"\r\n").unwrap();
-
-    let entry = disk
-        .app
-        .maildir_entry_get(&disk.session, &maildir, "1.host")
-        .unwrap();
-    let flags: Vec<&MaildirFlag> = entry.flags().iter().collect();
-    assert_eq!(flags, [&MaildirFlag::keyword("$Junk")]);
 }
 
 #[test]
@@ -204,31 +167,4 @@ fn a_copy_out_of_a_file_that_cannot_be_read_delivers_nothing() {
         .unwrap();
     assert_eq!(names(&root, "cur"), ["1.host:2,Sa"]);
     assert_eq!(names(&dir.path().join("B"), "cur").len(), 1);
-}
-
-#[test]
-fn a_keyword_differing_by_case_takes_the_slot_the_file_names() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let (mut disk, maildir) = store_with(root, b"0 $Forwarded\n");
-    fs::write(root.join("cur/1.host:2,"), b"\r\n").unwrap();
-
-    disk.app
-        .maildir_flags_add(
-            &disk.session,
-            &maildir,
-            "1.host",
-            &keyword("$forwarded"),
-            MaildirUnique::draw(),
-        )
-        .unwrap();
-    assert_eq!(names(root, "cur"), ["1.host:2,a"]);
-
-    disk.app
-        .maildir_flags_remove(&disk.session, &maildir, "1.host", &keyword("$FORWARDED"))
-        .unwrap();
-    assert_eq!(names(root, "cur"), ["1.host:2,"]);
-
-    let table = fs::read_to_string(root.join("dovecot-keywords")).unwrap();
-    assert_eq!(table, "0 $Forwarded\n");
 }

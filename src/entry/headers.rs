@@ -259,3 +259,128 @@ fn uses_crlf(bytes: &[u8]) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{
+        string::{String, ToString},
+        vec::Vec,
+    };
+
+    use crate::{
+        entry::headers::{extract_keywords_header, inject_header, inject_keywords, strip_headers},
+        flag::KeywordHeader,
+    };
+
+    #[test]
+    fn extract_x_keywords_comma_separated() {
+        let msg = b"From: a@b\r\nX-Keywords: Work, Personal,Urgent\r\n\r\nbody";
+        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
+        assert_eq!(kws, vec!["Work", "Personal", "Urgent"]);
+    }
+
+    #[test]
+    fn extract_x_label_space_separated() {
+        let msg = b"X-Label: work personal urgent\n\nbody";
+        let kws = extract_keywords_header(msg, KeywordHeader::XLabel);
+        assert_eq!(kws, vec!["work", "personal", "urgent"]);
+    }
+
+    #[test]
+    fn extract_handles_line_folding() {
+        let msg = b"X-Keywords: Work,\r\n    Personal,\r\n\tUrgent\r\n\r\nbody";
+        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
+        assert_eq!(kws, vec!["Work", "Personal", "Urgent"]);
+    }
+
+    #[test]
+    fn extract_missing_header() {
+        let msg = b"From: a@b\r\n\r\nbody";
+        let kws = extract_keywords_header(msg, KeywordHeader::XKeywords);
+        assert!(kws.is_empty());
+    }
+
+    #[test]
+    fn strip_removes_named_headers() {
+        let msg = b"From: a@b\r\nX-Mozilla-Status: 0001\r\nDate: now\r\n\r\nbody";
+        let out = strip_headers(msg, &["X-Mozilla-Status"]);
+        assert_eq!(out, b"From: a@b\r\nDate: now\r\n\r\nbody");
+    }
+
+    #[test]
+    fn strip_removes_folded_continuations() {
+        let msg = b"From: a@b\r\nX-Keywords: Work,\r\n    Personal\r\nDate: now\r\n\r\nbody";
+        let out = strip_headers(msg, &["X-Keywords"]);
+        assert_eq!(out, b"From: a@b\r\nDate: now\r\n\r\nbody");
+    }
+
+    #[test]
+    fn strip_case_insensitive() {
+        let msg = b"x-keywords: Work\r\n\r\nbody";
+        let out = strip_headers(msg, &["X-Keywords"]);
+        assert_eq!(out, b"\r\nbody");
+    }
+
+    #[test]
+    fn inject_after_date_header() {
+        let msg = b"From: a@b\r\nDate: now\r\nSubject: hi\r\n\r\nbody";
+        let out = inject_header(msg, "X-Keywords", "Work, Personal");
+        assert_eq!(
+            out,
+            b"From: a@b\r\nDate: now\r\nX-Keywords: Work, Personal\r\nSubject: hi\r\n\r\nbody"
+        );
+    }
+
+    #[test]
+    fn inject_without_date_prepends() {
+        let msg = b"From: a@b\r\nSubject: hi\r\n\r\nbody";
+        let out = inject_header(msg, "X-Keywords", "Work");
+        assert_eq!(
+            out,
+            b"X-Keywords: Work\r\nFrom: a@b\r\nSubject: hi\r\n\r\nbody"
+        );
+    }
+
+    #[test]
+    fn inject_lf_message_keeps_lf() {
+        let msg = b"Date: now\n\nbody";
+        let out = inject_header(msg, "X-Keywords", "Work");
+        assert_eq!(out, b"Date: now\nX-Keywords: Work\n\nbody");
+    }
+
+    #[test]
+    fn normal_keyword_round_trips_via_header() {
+        let keywords = vec!["Important".to_string()];
+        let msg = inject_keywords(
+            b"Date: now\r\n\r\nhdr".to_vec(),
+            KeywordHeader::XKeywords,
+            &keywords,
+        );
+        let kws = extract_keywords_header(&msg, KeywordHeader::XKeywords);
+        assert_eq!(kws, keywords);
+    }
+
+    #[test]
+    fn keyword_with_separator_is_dropped_not_corrupted() {
+        let msg = b"Date: now\r\n\r\nsep".to_vec();
+        let keywords = vec!["Foo,Bar".to_string()];
+        let out = inject_keywords(msg.clone(), KeywordHeader::XKeywords, &keywords);
+        assert_eq!(out, msg);
+
+        let keywords = vec!["Foo Bar".to_string(), "Work".to_string()];
+        let out = inject_keywords(msg, KeywordHeader::XLabel, &keywords);
+        let kws = extract_keywords_header(&out, KeywordHeader::XLabel);
+        assert_eq!(kws, ["Work"]);
+    }
+
+    #[test]
+    fn a_keyword_holding_a_line_break_adds_no_header_to_the_message() {
+        let keywords: Vec<String> = ["Work", "x\r\nBcc: eve@example.org", "y\r\n\r\nbody"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let msg = b"Subject: a\r\n\r\nhello".to_vec();
+        let out = inject_keywords(msg, KeywordHeader::XKeywords, &keywords);
+        assert_eq!(out, b"X-Keywords: Work\r\nSubject: a\r\n\r\nhello");
+    }
+}

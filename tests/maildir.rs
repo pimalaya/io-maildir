@@ -1,6 +1,6 @@
 //! # Maildirs
 //!
-//! Each Maildir coroutine run on the scripted host.
+//! Each Maildir coroutine, driven by hand.
 
 extern crate alloc;
 
@@ -448,6 +448,18 @@ mod load {
             matches!(err, MaildirLoadError::MissingSubdir(CUR, _)),
             "{err}"
         );
+    }
+
+    #[test]
+    fn loading_a_reserved_name_or_a_path_leaving_the_root_is_refused() {
+        for name in ["new", "cur", "tmp", "Work/tmp", "..", "Work/..", "."] {
+            let name = MaildirPath::from(name);
+            let err = script(maildir_load(IO, &store(), &name), &[]).unwrap_err();
+            assert!(
+                matches!(&err, MaildirLoadError::NotAFolder(path) if *path == name),
+                "{err}"
+            );
+        }
     }
 }
 

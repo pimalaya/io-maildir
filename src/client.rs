@@ -14,12 +14,13 @@
 //! the process id or the host name.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_maildir::{
 //!     client::{MaildirRun, MaildirSession},
 //!     entry::MaildirUnique,
 //! };
 //!
-//! io_free::app! {
+//! app! {
 //!     fs: io_fs_std;
 //! }
 //!
@@ -41,6 +42,8 @@ use alloc::{
     string::String,
     vec::Vec,
 };
+
+use io_free::run_traits;
 
 use crate::{
     client::error::MaildirClientError,
@@ -89,7 +92,7 @@ impl MaildirSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The Maildir operations, run blocking on a catalogue.
     ///
     /// Each command runs one coroutine. Whether the flushes of a delivery

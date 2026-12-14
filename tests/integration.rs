@@ -31,7 +31,7 @@
 
 mod on_disk;
 
-use std::path::Path;
+use std::{fs, path::Path};
 
 use io_maildir::{
     client::MaildirRun,
@@ -382,7 +382,7 @@ fn end_to_end() {
         "copy must preserve the source flags",
     );
     assert_eq!(
-        std::fs::read_dir(drafts.tmp().as_str())
+        fs::read_dir(drafts.tmp().as_str())
             .expect("read drafts tmp")
             .count(),
         0,
@@ -455,7 +455,7 @@ fn end_to_end() {
                 .unwrap_or(false)
         })
         .expect("locate copy of body_b in archive");
-    std::fs::remove_file(archived_b.path().as_str()).expect("remove archived copy of body_b");
+    fs::remove_file(archived_b.path().as_str()).expect("remove archived copy of body_b");
     assert_eq!(
         disk.app.maildir_entry_list(&archive).unwrap().len(),
         1,
@@ -493,4 +493,105 @@ fn build_eml(from: &str, tag: &str) -> String {
         &format!("This is automated test email {tag} from io-maildir tests."),
     ]
     .join("\r\n")
+}
+
+/// The Maildir++ layout on a real store: the root is the inbox and every
+/// folder a dotted sibling of its cur/new/tmp, renamed and deleted with
+/// its children.
+#[test]
+fn a_maildirpp_store_runs_every_command() {
+    let _ = env_logger::try_init();
+
+    let dir = tempdir().expect("create tempdir");
+    let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
+    let mut disk = OnDisk::new(root.clone());
+    disk.session.store.maildirpp = true;
+
+    for name in ["", "Lists", "Lists/rust"] {
+        disk.app
+            .maildir_create(&disk.session, name)
+            .expect("create maildir");
+    }
+    for path in ["cur", ".Lists/cur", ".Lists.rust/new", ".Lists.rust/tmp"] {
+        assert!(Path::new(root.join(path).as_str()).is_dir(), "{path}");
+    }
+    assert!(!Path::new(root.join("Lists").as_str()).exists());
+
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
+        .expect("list maildirs")
+        .maildirs;
+    assert_eq!(maildirs.len(), 3);
+
+    let inbox = disk
+        .app
+        .maildir_load(&disk.session, "")
+        .expect("load inbox");
+    let rust = disk
+        .app
+        .maildir_load(&disk.session, "Lists/rust")
+        .expect("load Lists/rust");
+    assert_eq!(rust.path(), &root.join(".Lists.rust"));
+
+    let body = build_eml("dave@example.org", "maildir++");
+    let MaildirEntryStoreOutput { id, .. } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &rust,
+            MaildirSubdir::Cur,
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
+            body.clone().into_bytes(),
+            MaildirUnique::draw(),
+        )
+        .expect("store into Lists/rust");
+
+    let copy_id = disk
+        .app
+        .maildir_entry_copy(
+            &disk.session,
+            &id,
+            &rust,
+            &inbox,
+            None,
+            MaildirUnique::draw(),
+        )
+        .expect("copy into the inbox");
+    let copy = disk
+        .app
+        .maildir_entry_get(&disk.session, &inbox, &copy_id)
+        .expect("get the copy");
+    assert_eq!(copy.contents(), body.as_bytes());
+
+    disk.app
+        .maildir_rename(&disk.session, "Lists", "Archive")
+        .expect("rename Lists to Archive");
+    assert!(!Path::new(root.join(".Lists").as_str()).exists());
+    assert!(!Path::new(root.join(".Lists.rust").as_str()).exists());
+
+    let archived = disk
+        .app
+        .maildir_load(&disk.session, "Archive/rust")
+        .expect("load Archive/rust");
+    assert_eq!(archived.path(), &root.join(".Archive.rust"));
+    let moved = disk
+        .app
+        .maildir_entry_get(&disk.session, &archived, &id)
+        .expect("the entry follows its folder");
+    assert_eq!(moved.contents(), body.as_bytes());
+
+    disk.app
+        .maildir_delete(&disk.session, "Archive")
+        .expect("delete Archive");
+    assert!(!Path::new(root.join(".Archive").as_str()).exists());
+    assert!(!Path::new(root.join(".Archive.rust").as_str()).exists());
+
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
+        .expect("list after delete")
+        .maildirs;
+    assert_eq!(maildirs.len(), 1, "only the inbox should remain");
+    assert!(maildirs.contains(&inbox));
 }

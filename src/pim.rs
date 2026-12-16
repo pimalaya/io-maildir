@@ -1,9 +1,9 @@
 //! # PIM
 //!
 //! Maildir as a backend of io-pim's contract: [`MaildirPimBackend`] lists
-//! the Maildirs of a store and the envelopes of one, and delivers a
-//! message to one, over the filesystem requests of the library, no
-//! session kept.
+//! the Maildirs of a store and the envelopes of one, delivers a message to
+//! one and writes the flags of its entries, over the filesystem requests
+//! of the library, no session kept.
 
 use core::error::Error;
 
@@ -19,23 +19,25 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope, pim_envelopes_page},
-        flag::{PimFlag, PimFlagIana, pim_flags},
+        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
             pim_mailbox_level,
         },
-        message::PimMessageAdd,
+        message::{PimMessageAdd, pim_message_missing},
     },
 };
 
 use crate::{
     coroutine::MaildirIo,
     entry::{
-        MaildirUnique, list::maildir_entry_list, read::maildir_entry_read_readable,
-        store::maildir_entry_store,
+        MaildirUnique, list::maildir_entry_list, locate_many::maildir_entry_locate_many,
+        read::maildir_entry_read_readable, store::maildir_entry_store,
     },
-    flag::MaildirFlag,
+    flag::{
+        MaildirFlag, add::maildir_flags_add, remove::maildir_flags_remove, set::maildir_flags_set,
+    },
     maildir::{
         Maildir, MaildirSubdir,
         create::maildir_create,
@@ -62,7 +64,7 @@ impl MaildirPimBackend {
     /// Refuses a level `name` holding `/`, named `cur`, `new` or `tmp`,
     /// starting with a dot, which the listing hides, or holding one on
     /// Maildir++, where it delimits the hierarchy.
-    fn level(&self, name: &str) -> Result<()> {
+    pub fn level(&self, name: &str) -> Result<()> {
         pim_mailbox_level(name, '/')?;
 
         let text = match name {
@@ -80,6 +82,19 @@ impl MaildirPimBackend {
             _ => return Ok(()),
         };
         Err(backend(text))
+    }
+
+    /// Refuses to create the Maildir `path` when taken: by a folder as
+    /// `mailbox-duplicate`, by any other file uncoded.
+    pub async fn vacant<V: MaildirIo>(&self, io: Io<V>, path: &str) -> Result<()> {
+        let target = self.store.resolve(&MaildirPath::from(path));
+        match io.path_meta(target.as_str()).await {
+            Ok(meta) if meta.kind == FsKind::Dir => Err(pim_mailbox_duplicate(path, None)),
+            Ok(_) => Err(backend(format!(
+                "Cannot create Maildir `{path}`: a file of that name is in the way"
+            ))),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Refuses to `verb` the store root, named as the listing names it.
@@ -159,17 +174,7 @@ impl<V: MaildirIo> PimMailboxCreate<V> for MaildirPimBackend {
             None => name.to_string(),
         };
         self.level(name)?;
-
-        let target = self.store.resolve(&MaildirPath::from(path.as_str()));
-        match io.path_meta(target.as_str()).await {
-            Ok(meta) if meta.kind == FsKind::Dir => return Err(pim_mailbox_duplicate(&path, None)),
-            Ok(_) => {
-                let text =
-                    format!("Cannot create Maildir `{path}`: a file of that name is in the way");
-                return Err(backend(text));
-            }
-            Err(_) => {}
-        }
+        self.vacant(io, &path).await?;
 
         let created = maildir_create(io, &self.store, &MaildirPath::from(path.as_str())).await;
         created.map_err(failed)?;
@@ -326,20 +331,75 @@ impl<V: MaildirIo> PimMessageAdd<V> for MaildirPimBackend {
     ) -> Result<Option<String>> {
         let maildir = maildir_resolve(io, &self.store, mailbox).await;
         let maildir = maildir.map_err(resolve)?;
-        let flags = flags.iter().map(|flag| match flag.iana {
-            Some(PimFlagIana::Seen) => MaildirFlag::Seen,
-            Some(PimFlagIana::Answered) => MaildirFlag::Replied,
-            Some(PimFlagIana::Flagged) => MaildirFlag::Flagged,
-            Some(PimFlagIana::Draft) => MaildirFlag::Draft,
-            Some(PimFlagIana::Deleted) => MaildirFlag::Trashed,
-            Some(PimFlagIana::Forwarded) => MaildirFlag::Passed,
-            _ => MaildirFlag::Keyword(flag.raw.clone()),
-        });
-        let (flags, contents) = (flags.collect(), message.to_vec());
+        let flags = flags.iter().map(maildir_flag).collect();
         let (cur, unique) = (MaildirSubdir::Cur, MaildirUnique::draw());
+        let contents = message.to_vec();
         let store =
             maildir_entry_store(io, &maildir, cur, &flags, contents, &self.options, &unique);
         Ok(Some(store.await.map_err(failed)?.id))
+    }
+}
+
+impl<V: MaildirIo> PimFlagWrite<V> for MaildirPimBackend {
+    /// Adds, removes or sets `flags` in the file name of each entry of
+    /// `ids` the Maildir the name resolves to holds, a keyword kept as the
+    /// options say, every id located before any write; an entry two ids
+    /// name is written and counted once.
+    async fn flag_write(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+        flags: &[PimFlag],
+        op: PimFlagOp,
+    ) -> Result<PimFlagged> {
+        let maildir = maildir_resolve(io, &self.store, mailbox).await;
+        let maildir = maildir.map_err(resolve)?;
+        let flags = flags.iter().map(maildir_flag).collect();
+        let located = maildir_entry_locate_many(io, &maildir, ids).await;
+        let located = located.map_err(failed)?;
+        let (mut paths, mut errors) = (Vec::new(), Vec::new());
+
+        for id in ids {
+            match located.get(*id) {
+                Some(entry) if !paths.contains(&&entry.path) => paths.push(&entry.path),
+                Some(_) => continue,
+                None => {
+                    errors.push(pim_message_missing(id));
+                    continue;
+                }
+            }
+
+            let (opts, unique) = (&self.options, MaildirUnique::draw());
+            let written = match op {
+                PimFlagOp::Add => maildir_flags_add(io, &maildir, id, &flags, opts, &unique)
+                    .await
+                    .map_err(failed),
+                PimFlagOp::Remove => maildir_flags_remove(io, &maildir, id, &flags, opts)
+                    .await
+                    .map_err(failed),
+                PimFlagOp::Set => maildir_flags_set(io, &maildir, id, &flags, opts, &unique)
+                    .await
+                    .map_err(failed),
+            };
+            written?;
+        }
+
+        let count = paths.len();
+        Ok(PimFlagged { count, errors })
+    }
+}
+
+/// The Maildir letter of a flag, else its keyword as spelled.
+fn maildir_flag(flag: &PimFlag) -> MaildirFlag {
+    match flag.iana {
+        Some(PimFlagIana::Seen) => MaildirFlag::Seen,
+        Some(PimFlagIana::Answered) => MaildirFlag::Replied,
+        Some(PimFlagIana::Flagged) => MaildirFlag::Flagged,
+        Some(PimFlagIana::Draft) => MaildirFlag::Draft,
+        Some(PimFlagIana::Deleted) => MaildirFlag::Trashed,
+        Some(PimFlagIana::Forwarded) => MaildirFlag::Passed,
+        _ => MaildirFlag::Keyword(flag.raw.clone()),
     }
 }
 

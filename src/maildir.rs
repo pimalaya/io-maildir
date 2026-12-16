@@ -6,13 +6,14 @@
 //!
 //! The I/O-free coroutines managing the tree live in the submodules
 //! next to this file: [`create`], [`delete`], [`list`], [`load`] and
-//! [`rename`].
+//! [`rename`]; [`resolve`] reads a mailbox argument into a Maildir.
 
 pub mod create;
 pub mod delete;
 pub mod list;
 pub mod load;
 pub mod rename;
+pub mod resolve;
 
 use core::{
     error::Error,

@@ -71,6 +71,8 @@
 //! The `parser` feature pulls mail-parser in to expose
 //! [`entry::MaildirFullEntry::parsed`], and the `serde` feature
 //! forwards serde support to mail-parser so parsed entries serialise.
+//! The `pim` feature adds the [`pim`] module: a store as a backend of
+//! io-pim's contract, [`pim::MaildirPimBackend`].
 //!
 //! Runnable programs live in the [examples] folder, and the tests
 //! demonstrate real usage.
@@ -92,4 +94,7 @@ pub mod flag;
 pub mod maildir;
 pub mod options;
 pub mod path;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod store;

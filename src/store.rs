@@ -5,13 +5,59 @@
 //! Wraps the filesystem root with the layout convention used to map a
 //! logical [`MaildirPath`] to its on-disk [`MaildirFsPath`]. Plain Maildir is
 //! the zero-subfolders degenerate case of fs.
+//!
+//! The store also reads the mailbox arguments an application is given
+//! ([`MaildirStore::logical`]), refusing with [`MaildirNameError`].
 
-use alloc::string::String;
+use core::{error::Error, fmt};
+
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use crate::{
-    maildir::{CUR, NEW, SEPARATOR, TMP},
+    maildir::{CUR, Maildir, NEW, SEPARATOR, TMP},
     path::{MaildirFsPath, MaildirPath},
 };
+
+/// The name the Maildir at the store root lists under, the inbox unless
+/// a folder of the store already takes that name.
+pub const INBOX: &str = "INBOX";
+
+/// The name the root lists under when a folder takes [`INBOX`].
+pub const ROOT: &str = ".";
+
+/// What a mailbox argument is refused for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaildirNameError {
+    /// The mailbox argument is an absolute path outside the store root.
+    MailboxOutside {
+        /// The mailbox argument.
+        mailbox: String,
+        /// The store root.
+        root: String,
+    },
+    /// The mailbox argument holds a `..`.
+    MailboxParent(String),
+}
+
+impl fmt::Display for MaildirNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MailboxOutside { mailbox, root } => write!(
+                f,
+                "Maildir mailbox `{mailbox}` is outside the store root `{root}`"
+            ),
+            Self::MailboxParent(mailbox) => write!(
+                f,
+                "Invalid Maildir mailbox `{mailbox}`: it must not contain `..`"
+            ),
+        }
+    }
+}
+
+impl Error for MaildirNameError {}
 
 /// Root folder holding one or more Maildirs, plus the layout used to
 /// translate logical mailbox names to on-disk paths.
@@ -99,6 +145,89 @@ impl MaildirStore {
         } else {
             Some(MaildirPath::from(rel))
         }
+    }
+
+    /// The name, relative to the root, of the mailbox argument `mailbox`,
+    /// empty for the root itself, levels joined by `/` whatever the
+    /// layout.
+    ///
+    /// An absolute path must lie under the root and a `..` level is
+    /// refused, so nothing resolves outside the store; `.` levels and a
+    /// trailing separator are left out, and on Maildir++ an on-disk
+    /// `.a.b` reads as `a/b`.
+    pub fn logical(&self, mailbox: &str) -> Result<String, MaildirNameError> {
+        let mut levels = self.levels(mailbox);
+
+        if self.is_absolute(mailbox) {
+            let root = self.root.as_str();
+            let root_levels = self.levels(root);
+            let under = self.is_absolute(root) && levels.starts_with(&root_levels);
+
+            if !under {
+                return Err(MaildirNameError::MailboxOutside {
+                    mailbox: mailbox.to_string(),
+                    root: root.to_string(),
+                });
+            }
+
+            levels.drain(..root_levels.len());
+        }
+
+        if levels.contains(&"..") {
+            return Err(MaildirNameError::MailboxParent(mailbox.to_string()));
+        }
+
+        if self.maildirpp
+            && let [level] = levels.as_slice()
+            && level.starts_with('.')
+            && *level != ROOT
+        {
+            let name = self.relative(&self.root.join(level)).unwrap_or_default();
+            return Ok(name.to_string());
+        }
+
+        Ok(levels.join("/"))
+    }
+
+    /// The path of `maildir` relative to the root, empty for the root,
+    /// which the Maildir coroutines name it by.
+    pub fn relative_name(&self, maildir: &Maildir) -> String {
+        let name = self.relative(maildir.path());
+        name.map(|name| name.to_string()).unwrap_or_default()
+    }
+
+    /// The name the root lists under: [`INBOX`], or [`ROOT`] when
+    /// `inbox`, the store's inbox, is a folder below it.
+    pub fn root_name(&self, inbox: Option<&Maildir>) -> &'static str {
+        match inbox {
+            Some(inbox) if inbox.path() != &self.root => ROOT,
+            _ => INBOX,
+        }
+    }
+
+    /// The levels of a path, `.` ones left out, split on `/`, and on `\`
+    /// too in a store whose separator is not the colon, which sits on a
+    /// filesystem where it separates paths.
+    fn levels<'a>(&self, path: &'a str) -> Vec<&'a str> {
+        let windows = self.separator != SEPARATOR;
+        let separator = |c: char| c == '/' || (windows && c == '\\');
+        let level = |level: &&str| !level.is_empty() && *level != ".";
+        path.split(separator).filter(level).collect()
+    }
+
+    /// Whether `path` is absolute: it starts with a separator, or with a
+    /// drive and a separator in a store whose separator is not the colon.
+    fn is_absolute(&self, path: &str) -> bool {
+        let windows = self.separator != SEPARATOR;
+        let separator = |c: char| c == '/' || (windows && c == '\\');
+
+        if path.starts_with(separator) {
+            return true;
+        }
+
+        let mut chars = path.chars();
+        let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+        windows && drive && chars.next() == Some(':') && chars.next().is_some_and(separator)
     }
 }
 

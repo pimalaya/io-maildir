@@ -22,6 +22,7 @@ client = []
 std = ["dep:gethostname"]
 parser = ["dep:mail-parser"]
 serde = ["mail-parser?/serde"]
+pim = ["std", "dep:chrono", "dep:io-pim", "dep:mime-rs"]
 
 [[example]]
 name = "std_store_entry"
@@ -34,13 +35,18 @@ io-fs-std = { version = "0.1", default-features = false }
 tempfile = "3.20"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, optional = true }
 gethostname = { version = "1", default-features = false, optional = true }
 io-free = { version = "0.1", default-features = false }
 io-fs = { version = "0.1", default-features = false }
+io-pim = { version = "0.1", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false, optional = true }
+mime-rs = { version = "0.2", default-features = false, features = ["parser"], optional = true }
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
-io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
-io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-free = { path = "../io-free" }
+io-fs = { path = "../io-fs" }
+io-fs-std = { path = "../io-fs-std" }
+io-pim = { path = "../io-pim" }
+io-process = { path = "../io-process" }

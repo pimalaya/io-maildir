@@ -2,8 +2,8 @@
 //!
 //! Maildir as a backend of io-pim's contract: [`MaildirPimBackend`] lists
 //! the Maildirs of a store and the envelopes of one, delivers a message to
-//! one and writes the flags of its entries, over the filesystem requests
-//! of the library, no session kept.
+//! one, writes the flags of its entries, copies, moves and deletes them,
+//! over the filesystem requests of the library, no session kept.
 
 use core::error::Error;
 
@@ -25,15 +25,19 @@ use io_pim::{
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
             pim_mailbox_level,
         },
-        message::{PimMessageAdd, pim_message_missing},
+        message::{
+            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, pim_message_missing,
+        },
     },
 };
 
 use crate::{
     coroutine::MaildirIo,
     entry::{
-        MaildirUnique, list::maildir_entry_list, locate_many::maildir_entry_locate_many,
-        read::maildir_entry_read_readable, store::maildir_entry_store,
+        MaildirUnique, copy::maildir_entry_copy, delete::maildir_entry_delete,
+        list::maildir_entry_list, locate_many::maildir_entry_locate_many,
+        r#move::maildir_entry_move, read::maildir_entry_read_readable, store::maildir_entry_store,
     },
     flag::{
         MaildirFlag, add::maildir_flags_add, remove::maildir_flags_remove, set::maildir_flags_set,
@@ -114,7 +118,28 @@ impl MaildirPimBackend {
             "Cannot {verb} Maildir `{name}`: it is the store root"
         )))
     }
+
+    /// The Maildirs `from` and `to` resolve to, and the ids of `ids` the
+    /// first holds, each entry once, beside the error of each unknown id.
+    async fn located<'a, V: MaildirIo>(
+        &self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&'a str],
+    ) -> Result<(Maildir, Maildir, Found<'a>)> {
+        let source = maildir_resolve(io, &self.store, from).await;
+        let source = source.map_err(resolve)?;
+        let target = maildir_resolve(io, &self.store, to).await;
+        let target = target.map_err(resolve)?;
+        let found = found(io, &source, ids).await?;
+        Ok((source, target, found))
+    }
 }
+
+/// The ids a Maildir holds, each entry once, and the error of each unknown
+/// id, each once.
+type Found<'a> = (Vec<&'a str>, Vec<(Option<String>, PimError)>);
 
 impl<V: MaildirIo> PimMailboxList<V> for MaildirPimBackend {
     /// Every Maildir under the root sorted by name, the root named after
@@ -388,6 +413,125 @@ impl<V: MaildirIo> PimFlagWrite<V> for MaildirPimBackend {
         let count = paths.len();
         Ok(PimFlagged { count, errors })
     }
+}
+
+impl<V: MaildirIo> PimMessageCopy<V> for MaildirPimBackend {
+    /// Copies each entry of `ids` the Maildir `from` resolves to holds into
+    /// the one `to` resolves to, under a new name, every id located before
+    /// the first copy.
+    async fn message_copy(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let (source, target, (found, errors)) = self.located(io, from, to, ids).await?;
+
+        for id in &found {
+            let (opts, unique) = (&self.options, MaildirUnique::draw());
+            let copy = maildir_entry_copy(io, id, &source, &target, None, opts, &unique);
+            copy.await.map_err(failed)?;
+        }
+
+        let count = found.len();
+        Ok(PimMessagesDone { count, errors })
+    }
+}
+
+impl<V: MaildirIo> PimMessageMove<V> for MaildirPimBackend {
+    /// Moves each entry of `ids` the Maildir `from` resolves to holds into
+    /// the one `to` resolves to, every id located before the first move;
+    /// nothing moves within one Maildir, the ids kept.
+    async fn message_move(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let (source, target, (found, errors)) = self.located(io, from, to, ids).await?;
+
+        if source.path() != target.path() {
+            for id in &found {
+                let (opts, unique) = (&self.options, MaildirUnique::draw());
+                let moved = maildir_entry_move(io, id, &source, &target, None, opts, &unique);
+                moved.await.map_err(failed)?;
+            }
+        }
+
+        let count = found.len();
+        Ok(PimMessagesDone { count, errors })
+    }
+}
+
+impl<V: MaildirIo> PimMessageTrash<V> for MaildirPimBackend {
+    /// None: a Maildir marks no trash.
+    async fn mailbox_trash(&mut self, _io: Io<V>) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// The path of the Maildir the name resolves to, as the listing names
+    /// it.
+    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let maildir = maildir_resolve(io, &self.store, mailbox).await;
+        Ok(maildir.map_err(resolve)?.path().to_string())
+    }
+
+    /// Unlinks each entry of `ids` the Maildir holds, every id located
+    /// before the first removal.
+    async fn message_expunge(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDeleted> {
+        let maildir = maildir_resolve(io, &self.store, mailbox).await;
+        let maildir = maildir.map_err(resolve)?;
+        let (found, errors) = found(io, &maildir, ids).await?;
+
+        for id in &found {
+            maildir_entry_delete(io, &maildir, id)
+                .await
+                .map_err(failed)?;
+        }
+
+        Ok(PimMessagesDeleted {
+            deletion: PimDeletion::Removed,
+            count: found.len(),
+            errors,
+        })
+    }
+}
+
+/// The ids of `ids` the Maildir holds, each entry once, every id located
+/// before the first write, beside the error of each unknown id, each once.
+async fn found<'a, V: MaildirIo>(
+    io: Io<V>,
+    maildir: &Maildir,
+    ids: &[&'a str],
+) -> Result<Found<'a>> {
+    let located = maildir_entry_locate_many(io, maildir, ids).await;
+    let located = located.map_err(failed)?;
+    let (mut paths, mut found, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    let mut unknown = Vec::new();
+
+    for id in ids {
+        match located.get(*id) {
+            Some(entry) if !paths.contains(&&entry.path) => {
+                paths.push(&entry.path);
+                found.push(*id);
+            }
+            Some(_) => {}
+            None if !unknown.contains(id) => {
+                unknown.push(*id);
+                errors.push(pim_message_missing(id));
+            }
+            None => {}
+        }
+    }
+
+    Ok((found, errors))
 }
 
 /// The Maildir letter of a flag, else its keyword as spelled.

@@ -678,3 +678,41 @@ fn failed(err: impl Error) -> PimError {
 fn backend(err: impl ToString) -> PimError {
     PimError::new(PimErrorCode::Backend, err)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec::Vec};
+
+    use io_pim::mail::flag::PimFlag;
+
+    use crate::flag::MaildirFlag;
+
+    use super::{flag, maildir_flag};
+
+    /// `\Deleted` is the trashed letter, `$Forwarded` the passed one; any
+    /// other keyword is kept as spelled both ways, a letter read back in
+    /// its canonical spelling.
+    #[test]
+    fn a_flag_is_a_maildir_letter_else_a_keyword_as_spelled() {
+        let letters = [
+            "\\seen",
+            "\\Answered",
+            "\\Flagged",
+            "\\Draft",
+            "\\Deleted",
+            "forwarded",
+        ];
+        let letters = Vec::from_iter(letters.map(|raw| maildir_flag(&PimFlag::from_raw(raw))));
+        use MaildirFlag::*;
+        assert_eq!(
+            vec![Seen, Replied, Flagged, Draft, Trashed, Passed],
+            letters
+        );
+
+        let junk = maildir_flag(&PimFlag::from_raw("junk"));
+        assert_eq!(Keyword(String::from("junk")), junk);
+        assert_eq!("junk", flag(&junk).raw);
+        assert_eq!("$Forwarded", flag(&Passed).raw);
+        assert_eq!("Work", flag(&Keyword(String::from("Work"))).raw);
+    }
+}

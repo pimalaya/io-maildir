@@ -249,6 +249,38 @@ pub fn tree<F: Future>(coroutine: F, trees: &[&[(&str, FsKind)]]) -> Run<F::Outp
     })
 }
 
+/// Runs `coroutine` against one in-memory tree of files, each with its
+/// bytes, telling every request.
+///
+/// A path ending with `/` is an empty directory, a directory holding a
+/// listed path is there too, a path nothing lists is missing, a canonical
+/// path is the path itself, and every change is acknowledged without
+/// changing the files.
+pub fn disk<F: Future>(coroutine: F, files: &[(&str, &[u8])]) -> Run<F::Output> {
+    let tree = Vec::from_iter(files.iter().map(|(path, _)| (*path, FsKind::File)));
+
+    host(coroutine, |ask| match ask {
+        Ask::Meta(path) => match tree_kind(&tree, path) {
+            Some(kind) => Reply::Kind(kind),
+            None => Reply::Fail(FsError::NotFound),
+        },
+        Ask::DirRead(path) => match tree_kind(&tree, path) {
+            Some(FsKind::Dir) => {
+                let mut entries = tree_entries(&tree, path);
+                entries.retain(|entry| !entry.name.is_empty());
+                Reply::Entries(entries)
+            }
+            _ => Reply::Fail(FsError::NotFound),
+        },
+        Ask::FileRead(path) => match files.iter().find(|(listed, _)| listed == path) {
+            Some((_, bytes)) => Reply::Bytes(bytes.to_vec()),
+            None => Reply::Fail(FsError::NotFound),
+        },
+        Ask::Canonicalize(path) => Reply::Path(path.clone()),
+        _ => Reply::Done,
+    })
+}
+
 /// What `path` is in `tree`.
 fn tree_kind(tree: &[(&str, FsKind)], path: &str) -> Option<FsKind> {
     if let Some((_, kind)) = tree.iter().find(|(listed, _)| *listed == path) {

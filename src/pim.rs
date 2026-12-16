@@ -8,18 +8,23 @@
 use core::{cmp::Reverse, error::Error};
 
 use alloc::{
+    format,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 
 use io_free::io::Io;
+use io_fs::{FsAsk, path::FsKind};
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope},
         flag::{PimFlag, PimFlagIana, pim_flags},
-        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        mailbox::{
+            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+        },
         message::PimMessageAdd,
     },
 };
@@ -32,11 +37,15 @@ use crate::{
     },
     flag::MaildirFlag,
     maildir::{
-        MaildirSubdir,
+        Maildir, MaildirSubdir,
+        create::maildir_create,
+        delete::maildir_delete,
         list::maildir_list,
+        rename::maildir_rename,
         resolve::{MaildirResolveError, maildir_inbox, maildir_resolve, maildir_root_check},
     },
     options::MaildirOptions,
+    path::MaildirPath,
     store::MaildirStore,
 };
 
@@ -47,6 +56,49 @@ pub struct MaildirPimBackend {
     pub store: MaildirStore,
     /// How the entries read.
     pub options: MaildirOptions,
+}
+
+impl MaildirPimBackend {
+    /// Refuses a level `name` holding `/`, named `cur`, `new` or `tmp`,
+    /// starting with a dot, which the listing hides, or holding one on
+    /// Maildir++, where it delimits the hierarchy.
+    fn level(&self, name: &str) -> Result<()> {
+        pim_mailbox_level(name, '/')?;
+
+        let text = match name {
+            "cur" | "new" | "tmp" => {
+                format!("Maildir folder name `{name}` is reserved: it names a Maildir subdirectory")
+            }
+            _ if name.starts_with('.') => {
+                format!(
+                    "Maildir folder name `{name}` must not start with a dot: it would be hidden"
+                )
+            }
+            _ if self.store.maildirpp && name.contains('.') => format!(
+                "Maildir++ folder name `{name}` must not hold a dot: it delimits the hierarchy"
+            ),
+            _ => return Ok(()),
+        };
+        Err(backend(text))
+    }
+
+    /// Refuses to `verb` the store root, named as the listing names it.
+    async fn refuse_root<V: MaildirIo>(
+        &self,
+        io: Io<V>,
+        maildir: &Maildir,
+        verb: &str,
+    ) -> Result<()> {
+        if !self.store.relative_name(maildir).is_empty() {
+            return Ok(());
+        }
+
+        let inbox = maildir_inbox(io, &self.store).await.ok().flatten();
+        let name = self.store.root_name(inbox.as_ref());
+        Err(backend(format!(
+            "Cannot {verb} Maildir `{name}`: it is the store root"
+        )))
+    }
 }
 
 impl<V: MaildirIo> PimMailboxList<V> for MaildirPimBackend {
@@ -86,6 +138,126 @@ impl<V: MaildirIo> PimMailboxList<V> for MaildirPimBackend {
 
         let errors = errors.collect();
         Ok(PimMailboxes { mailboxes, errors })
+    }
+}
+
+impl<V: MaildirIo> PimMailboxCreate<V> for MaildirPimBackend {
+    /// Creates the Maildir `name` at the top of the store or under
+    /// `parent`, resolved as a listing names it; an existing folder is
+    /// `mailbox-duplicate`. Gives its path and its name.
+    async fn mailbox_create(
+        &mut self,
+        io: Io<V>,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
+        let path = match parent {
+            Some(parent) => {
+                let parent = maildir_resolve(io, &self.store, parent).await;
+                match self.store.relative_name(&parent.map_err(resolve)?) {
+                    parent if parent.is_empty() => name.to_string(),
+                    parent => format!("{parent}/{name}"),
+                }
+            }
+            None => name.to_string(),
+        };
+        self.level(name)?;
+
+        let target = self.store.resolve(&MaildirPath::from(path.as_str()));
+        match io.path_meta(target.as_str()).await {
+            Ok(meta) if meta.kind == FsKind::Dir => {
+                let text = format!("Cannot create mailbox `{path}`: it exists already");
+                return Err(PimError::new(PimErrorCode::MailboxDuplicate, text));
+            }
+            Ok(_) => {
+                let text =
+                    format!("Cannot create Maildir `{path}`: a file of that name is in the way");
+                return Err(backend(text));
+            }
+            Err(_) => {}
+        }
+
+        let created = maildir_create(io, &self.store, &MaildirPath::from(path.as_str())).await;
+        created.map_err(failed)?;
+        let maildir = maildir_resolve(io, &self.store, &path).await;
+        Ok((Some(maildir.map_err(resolve)?.path().to_string()), path))
+    }
+}
+
+impl<V: MaildirIo> PimMailboxRename<V> for MaildirPimBackend {
+    /// Renames the last level of the Maildir the name resolves to, the
+    /// root and an existing target refused. Gives its new path and name.
+    async fn mailbox_rename(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        name: &str,
+    ) -> Result<(Option<String>, String)> {
+        let maildir = maildir_resolve(io, &self.store, mailbox).await;
+        let maildir = maildir.map_err(resolve)?;
+        self.level(name)?;
+        self.refuse_root(io, &maildir, "rename").await?;
+
+        let from = self.store.relative_name(&maildir);
+        let to = match from.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{name}"),
+            None => name.to_string(),
+        };
+
+        let target = self.store.resolve(&MaildirPath::from(to.as_str()));
+        if io.path_meta(target.as_str()).await.is_ok() {
+            let text = format!("Cannot rename Maildir `{from}` to `{to}`: `{to}` already exists");
+            return Err(backend(text));
+        }
+
+        let (from, to) = (MaildirPath::from(from), MaildirPath::from(to));
+        maildir_rename(io, &self.store, &from, &to)
+            .await
+            .map_err(failed)?;
+        let renamed = maildir_resolve(io, &self.store, to.as_str()).await;
+        Ok((
+            Some(renamed.map_err(resolve)?.path().to_string()),
+            to.to_string(),
+        ))
+    }
+}
+
+impl<V: MaildirIo> PimMailboxDelete<V> for MaildirPimBackend {
+    /// Deletes the Maildir the name resolves to with its messages, the
+    /// root refused, and one holding other Maildirs or any directory but
+    /// `cur`, `new` and `tmp`, which removal would take, naming them.
+    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let maildir = maildir_resolve(io, &self.store, mailbox).await;
+        let maildir = maildir.map_err(resolve)?;
+        self.refuse_root(io, &maildir, "delete").await?;
+
+        let name = self.store.relative_name(&maildir);
+        let prefix = format!("{name}/");
+        let listing = maildir_list(io, &self.store).await.map_err(failed)?;
+        let listed = listing.maildirs.iter();
+        let listed = listed.map(|maildir| self.store.relative_name(maildir));
+        let mut children = Vec::from_iter(listed.filter(|child| child.starts_with(&prefix)));
+
+        let entries = io.dir_read(maildir.path().as_str()).await.map_err(failed)?;
+        for entry in entries {
+            let child = format!("{name}/{}", entry.name);
+            let subdir = matches!(entry.name.as_str(), "cur" | "new" | "tmp");
+            if entry.kind == FsKind::Dir && !subdir && !children.contains(&child) {
+                children.push(child);
+            }
+        }
+
+        if !children.is_empty() {
+            children.sort();
+            return Err(backend(format!(
+                "Cannot delete Maildir `{name}`: it holds `{}`; delete them first",
+                children.join("`, `")
+            )));
+        }
+
+        let deleted = maildir_delete(io, &self.store, &MaildirPath::from(name.as_str())).await;
+        deleted.map_err(failed)?;
+        Ok(maildir.path().to_string())
     }
 }
 

@@ -15,7 +15,7 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::io::Io;
+use io_free::{io::Io, vocab::Yields};
 use io_fs::{FsAsk, path::FsKind};
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
@@ -31,7 +31,9 @@ use io_pim::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_message_missing,
         },
-        search::{PimEnvelopeSearch, PimSearch, pim_envelopes_sort},
+        search::{
+            PimEnvelopeSearch, PimSearch, PimSearchMatch, PimSearchMatchParams, pim_envelopes_sort,
+        },
     },
 };
 
@@ -304,7 +306,8 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
         size: Option<u32>,
         _attachment: bool,
     ) -> Result<PimEnvelopes> {
-        let (mut envelopes, errors, total) = self.envelopes(io, mailbox, None, page).await?;
+        let every = async |_, _: &[PimFlag]| true;
+        let (mut envelopes, errors, total) = self.envelopes(io, mailbox, every, page).await?;
         pim_envelopes_sort(&mut envelopes, None);
         let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
         Ok(PimEnvelopes {
@@ -316,9 +319,10 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
     }
 }
 
-impl<V: MaildirIo> PimEnvelopeSearch<V> for MaildirPimBackend {
+impl<V: MaildirIo + Yields<PimSearchMatch>> PimEnvelopeSearch<V> for MaildirPimBackend {
     /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
-    /// search matches, sorted in its order, paged in memory, no total.
+    /// host tells a hit ([`PimSearchMatch`]), sorted in the search's order,
+    /// paged in memory, no total.
     async fn envelope_search(
         &mut self,
         io: Io<V>,
@@ -328,7 +332,14 @@ impl<V: MaildirIo> PimEnvelopeSearch<V> for MaildirPimBackend {
         size: Option<u32>,
         _attachment: bool,
     ) -> Result<PimEnvelopes> {
-        let (mut envelopes, errors, _) = self.envelopes(io, mailbox, Some(search), page).await?;
+        let hit = async |raw, flags: &[PimFlag]| {
+            let ask = PimSearchMatchParams {
+                raw,
+                flags: flags.to_vec(),
+            };
+            io.r#yield::<PimSearchMatch, _, _>(ask, |hit| hit).await
+        };
+        let (mut envelopes, errors, _) = self.envelopes(io, mailbox, hit, page).await?;
         pim_envelopes_sort(&mut envelopes, search.sort);
         let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
         Ok(PimEnvelopes {
@@ -342,14 +353,14 @@ impl<V: MaildirIo> PimEnvelopeSearch<V> for MaildirPimBackend {
 
 impl MaildirPimBackend {
     /// The envelope of every message file of the Maildir the name resolves
-    /// to the search keeps, read 64 at a time; the error of each unreadable
-    /// file then each holding no header field, on the first page only; and
-    /// how many files the Maildir holds.
+    /// to `keep` keeps, given its raw message and its flags, read 64 at a
+    /// time; the error of each unreadable file then each holding no header
+    /// field, on the first page only; and how many files the Maildir holds.
     async fn envelopes<V: MaildirIo>(
         &self,
         io: Io<V>,
         mailbox: &str,
-        search: Option<&PimSearch<'_>>,
+        mut keep: impl AsyncFnMut(Vec<u8>, &[PimFlag]) -> bool,
         page: u32,
     ) -> Result<(Vec<PimEnvelope>, Vec<(Option<String>, PimError)>, u64)> {
         let maildir = maildir_resolve(io, &self.store, mailbox).await;
@@ -362,14 +373,14 @@ impl MaildirPimBackend {
             let read = maildir_entry_read_readable(io, &maildir, chunk, &self.options).await;
             let read = read.map_err(failed)?;
 
-            for entry in &read.entries {
+            for entry in read.entries {
                 let id = entry.id().unwrap_or_default().to_string();
                 let Some(envelope) = pim_envelope(entry.contents()) else {
                     headerless.push(id);
                     continue;
                 };
                 let flags = pim_flags(entry.flags().iter().map(flag));
-                if search.is_none_or(|search| search.matches(entry.contents(), &flags)) {
+                if keep(entry.contents, &flags).await {
                     envelopes.push(PimEnvelope {
                         id,
                         flags,

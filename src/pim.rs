@@ -5,12 +5,11 @@
 //! message to one, over the filesystem requests of the library, no
 //! session kept.
 
-use core::{cmp::Reverse, error::Error};
+use core::error::Error;
 
 use alloc::{
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
 
@@ -19,11 +18,12 @@ use io_fs::{FsAsk, path::FsKind};
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
-        envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope},
+        envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope, pim_envelopes_page},
         flag::{PimFlag, PimFlagIana, pim_flags},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
-            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+            PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
+            pim_mailbox_level,
         },
         message::PimMessageAdd,
     },
@@ -128,11 +128,8 @@ impl<V: MaildirIo> PimMailboxList<V> for MaildirPimBackend {
         mailboxes.sort_by(|a, b| a.name.cmp(&b.name));
 
         let errors = listing.unreadable.into_iter().map(|folder| {
-            let err = PimError {
-                code: PimErrorCode::MailboxUnreadable,
-                text: String::from("Cannot read the Maildir folder"),
-                sources: vec![folder.error.to_string()],
-            };
+            let text = "Cannot read the Maildir folder";
+            let err = backend(folder.error).wrap(PimErrorCode::MailboxUnreadable, text);
             (Some(folder.path.to_string()), err)
         });
 
@@ -165,10 +162,7 @@ impl<V: MaildirIo> PimMailboxCreate<V> for MaildirPimBackend {
 
         let target = self.store.resolve(&MaildirPath::from(path.as_str()));
         match io.path_meta(target.as_str()).await {
-            Ok(meta) if meta.kind == FsKind::Dir => {
-                let text = format!("Cannot create mailbox `{path}`: it exists already");
-                return Err(PimError::new(PimErrorCode::MailboxDuplicate, text));
-            }
+            Ok(meta) if meta.kind == FsKind::Dir => return Err(pim_mailbox_duplicate(&path, None)),
             Ok(_) => {
                 let text =
                     format!("Cannot create Maildir `{path}`: a file of that name is in the way");
@@ -211,14 +205,11 @@ impl<V: MaildirIo> PimMailboxRename<V> for MaildirPimBackend {
         }
 
         let (from, to) = (MaildirPath::from(from), MaildirPath::from(to));
-        maildir_rename(io, &self.store, &from, &to)
-            .await
-            .map_err(failed)?;
+        let renamed = maildir_rename(io, &self.store, &from, &to).await;
+        renamed.map_err(failed)?;
         let renamed = maildir_resolve(io, &self.store, to.as_str()).await;
-        Ok((
-            Some(renamed.map_err(resolve)?.path().to_string()),
-            to.to_string(),
-        ))
+        let renamed = renamed.map_err(resolve)?;
+        Ok((Some(renamed.path().to_string()), to.to_string()))
     }
 }
 
@@ -249,10 +240,7 @@ impl<V: MaildirIo> PimMailboxDelete<V> for MaildirPimBackend {
 
         if !children.is_empty() {
             children.sort();
-            return Err(backend(format!(
-                "Cannot delete Maildir `{name}`: it holds `{}`; delete them first",
-                children.join("`, `")
-            )));
+            return Err(pim_mailbox_holds("Maildir", &name, &children));
         }
 
         let deleted = maildir_delete(io, &self.store, &MaildirPath::from(name.as_str())).await;
@@ -298,11 +286,8 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
             }
 
             for unreadable in read.unreadable {
-                let err = PimError {
-                    code: PimErrorCode::MessageUnreadable,
-                    text: String::from("Cannot read the message file"),
-                    sources: vec![unreadable.error.to_string()],
-                };
+                let text = "Cannot read the message file";
+                let err = backend(unreadable.error).wrap(PimErrorCode::MessageUnreadable, text);
                 errors.push((unreadable.entry.id().map(String::from), err));
             }
         }
@@ -317,19 +302,7 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
             errors.clear();
         }
 
-        envelopes.sort_by_key(|envelope| Reverse(envelope.date));
-        let count = envelopes.len() as u64;
-        let more = size.is_some_and(|size| u64::from(page) * u64::from(size) < count);
-
-        if let Some(size) = size {
-            let skip = (page.max(1) - 1) as usize * size as usize;
-            envelopes = envelopes
-                .into_iter()
-                .skip(skip)
-                .take(size as usize)
-                .collect();
-        }
-
+        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
         let total = Some(entries.len() as u64);
         Ok(PimEnvelopes {
             envelopes,

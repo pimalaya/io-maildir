@@ -1,9 +1,10 @@
 //! # PIM
 //!
 //! Maildir as a backend of io-pim's contract: [`MaildirPimBackend`] lists
-//! the Maildirs of a store and the envelopes of one, delivers a message to
-//! one, writes the flags of its entries, copies, moves and deletes them,
-//! over the filesystem requests of the library, no session kept.
+//! the Maildirs of a store and the envelopes of one, reads a message and
+//! delivers one to a Maildir, writes the flags of its entries, copies,
+//! moves and deletes them, over the filesystem requests of the library,
+//! no session kept.
 
 use core::error::Error;
 
@@ -26,8 +27,8 @@ use io_pim::{
             pim_mailbox_level,
         },
         message::{
-            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, pim_message_missing,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_message_missing,
         },
     },
 };
@@ -35,9 +36,16 @@ use io_pim::{
 use crate::{
     coroutine::MaildirIo,
     entry::{
-        MaildirUnique, copy::maildir_entry_copy, delete::maildir_entry_delete,
-        list::maildir_entry_list, locate_many::maildir_entry_locate_many,
-        r#move::maildir_entry_move, read::maildir_entry_read_readable, store::maildir_entry_store,
+        MaildirUnique,
+        copy::maildir_entry_copy,
+        delete::maildir_entry_delete,
+        get::{MaildirEntryGetError, maildir_entry_get},
+        list::maildir_entry_list,
+        locate::MaildirEntryLocateError,
+        locate_many::maildir_entry_locate_many,
+        r#move::maildir_entry_move,
+        read::maildir_entry_read_readable,
+        store::maildir_entry_store,
     },
     flag::{
         MaildirFlag, add::maildir_flags_add, remove::maildir_flags_remove, set::maildir_flags_set,
@@ -340,6 +348,50 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
             total,
             errors,
         })
+    }
+}
+
+impl<V: MaildirIo> PimMessageGet<V> for MaildirPimBackend {
+    /// Reads the entry of the Maildir the name resolves to, its flags from
+    /// its file name, a keyword kept as the options say. With `seen`, the
+    /// seen letter added as [`PimFlagWrite`] adds it.
+    async fn message_get(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        id: &str,
+        seen: bool,
+    ) -> Result<PimMessage> {
+        let maildir = maildir_resolve(io, &self.store, mailbox).await;
+        let maildir = maildir.map_err(resolve)?;
+        let entry = match maildir_entry_get(io, &maildir, id, &self.options).await {
+            Ok(entry) => entry,
+            Err(MaildirEntryGetError::Locate(MaildirEntryLocateError::NotFound(_))) => {
+                let name = match self.store.relative_name(&maildir) {
+                    name if name.is_empty() => {
+                        let inbox = maildir_inbox(io, &self.store).await.ok().flatten();
+                        self.store.root_name(inbox.as_ref()).to_string()
+                    }
+                    name => name.to_string(),
+                };
+                let text = format!("Message `{id}` not found in Maildir `{name}`");
+                return Err(PimError::new(PimErrorCode::MessageNotFound, text));
+            }
+            Err(err) => return Err(failed(err)),
+        };
+        let raw = entry.contents().to_vec();
+        let mut flags = Vec::from_iter(entry.flags().iter().map(flag));
+
+        if seen {
+            let seen = PimFlag::from_iana(PimFlagIana::Seen);
+            let seen = [seen];
+            self.flag_write(io, mailbox, &[id], &seen, PimFlagOp::Add)
+                .await?;
+            flags.extend(seen);
+        }
+
+        let flags = pim_flags(flags);
+        Ok(PimMessage { raw, flags })
     }
 }
 

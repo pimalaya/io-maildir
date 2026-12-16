@@ -1,7 +1,8 @@
 //! # PIM
 //!
 //! Maildir as a backend of io-pim's contract: [`MaildirPimBackend`] lists
-//! the Maildirs of a store and the envelopes of one, reads a message and
+//! the Maildirs of a store and the envelopes of one, searches them, reads
+//! a message and
 //! delivers one to a Maildir, writes the flags of its entries, copies,
 //! moves and deletes them, over the filesystem requests of the library,
 //! no session kept.
@@ -30,6 +31,7 @@ use io_pim::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_message_missing,
         },
+        search::{PimEnvelopeSearch, PimSearch, pim_envelopes_sort},
     },
 };
 
@@ -302,6 +304,54 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
         size: Option<u32>,
         _attachment: bool,
     ) -> Result<PimEnvelopes> {
+        let (mut envelopes, errors, total) = self.envelopes(io, mailbox, None, page).await?;
+        pim_envelopes_sort(&mut envelopes, None);
+        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total: Some(total),
+            errors,
+        })
+    }
+}
+
+impl<V: MaildirIo> PimEnvelopeSearch<V> for MaildirPimBackend {
+    /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
+    /// search matches, sorted in its order, paged in memory, no total.
+    async fn envelope_search(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        search: &PimSearch<'_>,
+        page: u32,
+        size: Option<u32>,
+        _attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let (mut envelopes, errors, _) = self.envelopes(io, mailbox, Some(search), page).await?;
+        pim_envelopes_sort(&mut envelopes, search.sort);
+        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total: None,
+            errors,
+        })
+    }
+}
+
+impl MaildirPimBackend {
+    /// The envelope of every message file of the Maildir the name resolves
+    /// to the search keeps, read 64 at a time; the error of each unreadable
+    /// file then each holding no header field, on the first page only; and
+    /// how many files the Maildir holds.
+    async fn envelopes<V: MaildirIo>(
+        &self,
+        io: Io<V>,
+        mailbox: &str,
+        search: Option<&PimSearch<'_>>,
+        page: u32,
+    ) -> Result<(Vec<PimEnvelope>, Vec<(Option<String>, PimError)>, u64)> {
         let maildir = maildir_resolve(io, &self.store, mailbox).await;
         let maildir = maildir.map_err(resolve)?;
         let entries = maildir_entry_list(io, &maildir).await;
@@ -314,13 +364,17 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
 
             for entry in &read.entries {
                 let id = entry.id().unwrap_or_default().to_string();
-                match pim_envelope(entry.contents()) {
-                    None => headerless.push(id),
-                    Some(envelope) => envelopes.push(PimEnvelope {
+                let Some(envelope) = pim_envelope(entry.contents()) else {
+                    headerless.push(id);
+                    continue;
+                };
+                let flags = pim_flags(entry.flags().iter().map(flag));
+                if search.is_none_or(|search| search.matches(entry.contents(), &flags)) {
+                    envelopes.push(PimEnvelope {
                         id,
-                        flags: pim_flags(entry.flags().iter().map(flag)),
+                        flags,
                         ..envelope
-                    }),
+                    });
                 }
             }
 
@@ -341,14 +395,7 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
             errors.clear();
         }
 
-        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
-        let total = Some(entries.len() as u64);
-        Ok(PimEnvelopes {
-            envelopes,
-            more,
-            total,
-            errors,
-        })
+        Ok((envelopes, errors, entries.len() as u64))
     }
 }
 

@@ -13,23 +13,15 @@ use alloc::{
     vec::Vec,
 };
 
-use chrono::{FixedOffset, TimeZone};
 use io_free::io::Io;
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
-        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
+        envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope},
         flag::{PimFlag, PimFlagIana, pim_flags},
-        header::{pim_header_decode, pim_message_id},
         mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
         message::PimMessageAdd,
-        part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
     },
-};
-use mime::{
-    header::marker::{DATE, FROM, IN_REPLY_TO, MESSAGE_ID, TO},
-    tree::{body::MimeBodyNode, cst::MimeCst, entity::MimeEntity},
-    value::address::{MimeAddressList, MimeMailbox},
 };
 
 use crate::{
@@ -123,7 +115,7 @@ impl<V: MaildirIo> PimEnvelopeList<V> for MaildirPimBackend {
 
             for entry in &read.entries {
                 let id = entry.id().unwrap_or_default().to_string();
-                match envelope(entry.contents()) {
+                match pim_envelope(entry.contents()) {
                     None => headerless.push(id),
                     Some(envelope) => envelopes.push(PimEnvelope {
                         id,
@@ -204,91 +196,6 @@ impl<V: MaildirIo> PimMessageAdd<V> for MaildirPimBackend {
             maildir_entry_store(io, &maildir, cur, &flags, contents, &self.options, &unique);
         Ok(Some(store.await.map_err(failed)?.id))
     }
-}
-
-/// The envelope of a raw message, its id and flags left to the caller,
-/// `None` when it holds no header field (RFC 5322 section 2.2).
-fn envelope(raw: &[u8]) -> Option<PimEnvelope> {
-    let message = MimeCst::parse(raw);
-    let root = &message.root;
-    let ftext =
-        |name: &[u8]| !name.is_empty() && name.iter().all(|b| matches!(b, 33..=57 | 59..=126));
-
-    if !root.header.fields().any(|field| ftext(field.name())) {
-        return None;
-    }
-
-    let addresses = |list: Option<MimeAddressList>| {
-        let Some(list) = list else {
-            return Vec::new();
-        };
-        let address = |mailbox: &MimeMailbox| {
-            let email = mailbox.address.clone().filter(|email| !email.is_empty())?;
-            let name = mailbox.name.clone();
-            Some(PimAddress { name, email })
-        };
-        list.mailboxes().filter_map(address).collect()
-    };
-    let ids = |ids: Option<Vec<String>>| {
-        let ids = ids.unwrap_or_default();
-        Vec::from_iter(ids.iter().filter_map(|id| pim_message_id(id)))
-    };
-    let date = root.header::<DATE>().filter(|date| date.is_valid());
-    let date = date.and_then(|date| {
-        let offset = FixedOffset::east_opt(i32::from(date.offset) * 60)?;
-        offset.timestamp_opt(date.to_unix_seconds(), 0).single()
-    });
-    let subject = root
-        .header
-        .get("Subject")
-        .map(|field| pim_header_decode(field.value()));
-
-    Some(PimEnvelope {
-        message_id: ids(root.header::<MESSAGE_ID>()).into_iter().next(),
-        in_reply_to: ids(root.header::<IN_REPLY_TO>()),
-        subject: subject.filter(|subject| !subject.is_empty()),
-        from: addresses(root.header::<FROM>()),
-        to: addresses(root.header::<TO>()),
-        date,
-        size: Some(raw.len() as u64),
-        has_attachment: Some(has_attachment(root, false)),
-        ..Default::default()
-    })
-}
-
-/// Whether a part, or a leaf under it, marks its message as holding an
-/// attachment, an attached message being a leaf.
-fn has_attachment(part: &MimeEntity, protocol: bool) -> bool {
-    let mime = match part.header.get("Content-Type") {
-        Some(field) => {
-            let value = String::from_utf8_lossy(field.value());
-            let media = value.split(';').next().unwrap_or_default();
-            let (kind, subtype) = media.split_once('/').unwrap_or_default();
-            pim_media_type(kind.trim().as_bytes(), subtype.trim().as_bytes())
-        }
-        None => match &part.body {
-            MimeBodyNode::Message(_) => String::from("message/rfc822"),
-            _ => String::from("text/plain"),
-        },
-    };
-
-    let MimeBodyNode::Multipart(multipart) = &part.body else {
-        let disposition = part.disposition().map(|disposition| disposition.kind);
-        let content_id = part.header.get("Content-ID").is_some_and(|field| {
-            let id = String::from_utf8_lossy(field.value());
-            let id = id.trim().strip_prefix('<').unwrap_or(id.trim());
-            !id.strip_suffix('>').unwrap_or(id).trim().is_empty()
-        });
-        let disposition = disposition.as_deref().map(str::as_bytes);
-        return pim_part_marks_attachment(&mime, disposition, content_id, protocol);
-    };
-
-    let subtype = mime.strip_prefix("multipart/").unwrap_or_default();
-    let mut parts = multipart.parts.iter().enumerate();
-    parts.any(|(index, part)| {
-        let protocol = pim_part_is_protocol(subtype.as_bytes(), index + 1);
-        has_attachment(&part.entity, protocol)
-    })
 }
 
 /// The flag of a Maildir letter, the keyword it stands for in its

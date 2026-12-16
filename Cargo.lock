@@ -350,7 +350,6 @@ dependencies = [
 name = "io-maildir"
 version = "0.5.0"
 dependencies = [
- "chrono",
  "env_logger",
  "gethostname",
  "io-free",
@@ -359,7 +358,6 @@ dependencies = [
  "io-pim",
  "log",
  "mail-parser",
- "mime-rs",
  "tempfile",
 ]
 

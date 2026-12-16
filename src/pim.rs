@@ -157,7 +157,7 @@ impl<V: MaildirIo> PimMailboxList<V> for MaildirPimBackend {
         maildir_root_check(io, store).await.map_err(backend)?;
         let inbox = maildir_inbox(io, store).await.map_err(backend)?;
         let root_name = store.root_name(inbox.as_ref());
-        let listing = maildir_list(io, store).await.map_err(backend)?;
+        let listing = maildir_list(io, store).await.map_err(failed)?;
 
         let mut mailboxes: Vec<PimMailbox> = listing
             .maildirs
@@ -196,6 +196,8 @@ impl<V: MaildirIo> PimMailboxCreate<V> for MaildirPimBackend {
         name: &str,
         parent: Option<&str>,
     ) -> Result<(Option<String>, String)> {
+        self.level(name)?;
+
         let path = match parent {
             Some(parent) => {
                 let parent = maildir_resolve(io, &self.store, parent).await;
@@ -206,7 +208,6 @@ impl<V: MaildirIo> PimMailboxCreate<V> for MaildirPimBackend {
             }
             None => name.to_string(),
         };
-        self.level(name)?;
         self.vacant(io, &path).await?;
 
         let created = maildir_create(io, &self.store, &MaildirPath::from(path.as_str())).await;
@@ -225,9 +226,9 @@ impl<V: MaildirIo> PimMailboxRename<V> for MaildirPimBackend {
         mailbox: &str,
         name: &str,
     ) -> Result<(Option<String>, String)> {
+        self.level(name)?;
         let maildir = maildir_resolve(io, &self.store, mailbox).await;
         let maildir = maildir.map_err(resolve)?;
-        self.level(name)?;
         self.refuse_root(io, &maildir, "rename").await?;
 
         let from = self.store.relative_name(&maildir);
@@ -433,20 +434,9 @@ impl<V: MaildirIo> PimFlagWrite<V> for MaildirPimBackend {
         let maildir = maildir_resolve(io, &self.store, mailbox).await;
         let maildir = maildir.map_err(resolve)?;
         let flags = flags.iter().map(maildir_flag).collect();
-        let located = maildir_entry_locate_many(io, &maildir, ids).await;
-        let located = located.map_err(failed)?;
-        let (mut paths, mut errors) = (Vec::new(), Vec::new());
+        let (found, errors) = found(io, &maildir, ids).await?;
 
-        for id in ids {
-            match located.get(*id) {
-                Some(entry) if !paths.contains(&&entry.path) => paths.push(&entry.path),
-                Some(_) => continue,
-                None => {
-                    errors.push(pim_message_missing(id));
-                    continue;
-                }
-            }
-
+        for id in &found {
             let (opts, unique) = (&self.options, MaildirUnique::draw());
             let written = match op {
                 PimFlagOp::Add => maildir_flags_add(io, &maildir, id, &flags, opts, &unique)
@@ -462,7 +452,7 @@ impl<V: MaildirIo> PimFlagWrite<V> for MaildirPimBackend {
             written?;
         }
 
-        let count = paths.len();
+        let count = found.len();
         Ok(PimFlagged { count, errors })
     }
 }

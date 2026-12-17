@@ -6,6 +6,9 @@
 //! delivers one to a Maildir, writes the flags of its entries, copies,
 //! moves and deletes them, over the filesystem requests of the library,
 //! no session kept.
+//!
+//! It declares what it serves, each capability with its level and its
+//! note (io-pim's `PimCapabilities`), the others answered `Unsupported`.
 
 use core::error::Error;
 
@@ -18,6 +21,10 @@ use alloc::{
 use io_free::{io::Io, vocab::Yields};
 use io_fs::{FsAsk, path::FsKind};
 use io_pim::{
+    capability::{
+        PimCapabilities, PimCapability as C, PimSearchOption as O,
+        PimSupport::{self, Full, None as Not, Partial},
+    },
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope, pim_envelopes_page},
@@ -29,12 +36,14 @@ use io_pim::{
         },
         message::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
-            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_message_missing,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
         },
         search::{
             PimEnvelopeSearch, PimSearch, PimSearchMatch, PimSearchMatchParams, pim_envelopes_sort,
         },
+        vacation::{PimVacationGet, PimVacationSet},
     },
+    session::PimSession,
 };
 
 use crate::{
@@ -66,6 +75,9 @@ use crate::{
     path::MaildirPath,
     store::MaildirStore,
 };
+
+/// What a keyword flag is, the header mode only reading.
+const KEYWORD: &str = "a keyword, kept only with `maildir.keywords.dovecot` on, in the dovecot-keywords file, which other readers may not see";
 
 /// The Maildir backend: a store and how its entries read (the custom
 /// keywords), no session.
@@ -152,6 +164,79 @@ impl MaildirPimBackend {
 /// The ids a Maildir holds, each entry once, and the error of each unknown
 /// id, each once.
 type Found<'a> = (Vec<&'a str>, Vec<(Option<String>, PimError)>);
+
+/// Maildir, the query evaluated by the host.
+impl PimCapabilities for MaildirPimBackend {
+    const CAPABILITIES: &'static [(C, PimSupport)] = &[
+        (C::MailboxList, Full),
+        (C::EnvelopeList, Full),
+        (C::MessageRead, Full),
+        (C::AttachmentList, Full),
+        (C::MessageMove, Full),
+        (C::FlagsSeen, Full),
+        (C::FlagsFlagged, Full),
+        (C::Search(O::Text), Full),
+        (C::Search(O::Title), Full),
+        (C::Search(O::Body), Full),
+        (C::Search(O::From), Full),
+        (C::Search(O::To), Full),
+        (C::Search(O::Cc), Full),
+        (C::Search(O::Bcc), Full),
+        (C::Search(O::With), Full),
+        (C::Search(O::IsRead), Full),
+        (C::Search(O::IsFlagged), Full),
+        (C::Search(O::IsAnswered), Full),
+        (C::Search(O::IsDraft), Full),
+        (C::Search(O::Tag), Full),
+        (C::Search(O::HasAttachment), Full),
+        (C::Search(O::Date), Full),
+        (C::Search(O::DateInstant), Full),
+        (C::Search(O::Mid), Full),
+        (C::Search(O::SortNewestFirst), Full),
+        (C::Search(O::SortOldestFirst), Full),
+        (C::Search(O::SortTitle), Full),
+        (C::Search(O::SortSender), Full),
+        (
+            C::Search(O::SortRelevance),
+            Not("no ranking without an index; a pimdir store's index ranks"),
+        ),
+        (C::EnvelopeSearch, Full),
+        (C::MessageAdd, Full),
+        (C::MessageCopy, Full),
+        (C::MessageRemove, Full),
+        (
+            C::MessageTrash,
+            Partial(
+                "finds the trash through `mailbox.alias.trash` alone, the backend marking none",
+            ),
+        ),
+        (C::FlagsAnswered, Full),
+        (C::FlagsDraft, Full),
+        (C::MailboxCreate, Full),
+        (C::MailboxRename, Full),
+        (
+            C::MailboxDelete,
+            Partial(
+                "a mailbox holding others is refused, naming them, rather than deleted with them",
+            ),
+        ),
+        (C::FlagsImportant, Partial(KEYWORD)),
+        (C::FlagsJunk, Partial(KEYWORD)),
+        (
+            C::Vacation,
+            Not("the auto-reply lives on the provider; configure its JMAP or Gmail block"),
+        ),
+    ];
+}
+
+/// Stateless: each call reads the store anew.
+impl<V> PimSession<V> for MaildirPimBackend {}
+
+impl<V> PimSubmit<V> for MaildirPimBackend {}
+
+impl<V> PimVacationGet<V> for MaildirPimBackend {}
+
+impl<V> PimVacationSet<V> for MaildirPimBackend {}
 
 impl<V: MaildirIo> PimMailboxList<V> for MaildirPimBackend {
     /// Every Maildir under the root sorted by name, the root named after

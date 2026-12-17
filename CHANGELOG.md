@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   let unique = MaildirUnique::draw();
   app.maildir_entry_store(&session, &inbox, MaildirSubdir::New, &flags, bytes, unique)?;
   ```
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `MaildirPimBackend` implements `PimCapabilities` (the rows of what a Maildir serves of the contract, each with its level and note), a stateless `PimSession` and, with the contract's `Unsupported` defaults, `PimSubmit`, `PimVacationGet` and `PimVacationSet`, so that io-pim's `pim_backends!` delegates every capability to it.
 
 ### Changed
 

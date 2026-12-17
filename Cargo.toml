@@ -43,8 +43,8 @@ log = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false, optional = true }
 
 [patch.crates-io]
-io-free = { path = "../io-free" }
-io-fs = { path = "../io-fs" }
-io-fs-std = { path = "../io-fs-std" }
-io-pim = { path = "../io-pim" }
-io-process = { path = "../io-process" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-pim.git = "https://github.com/pimalaya/io-pim"
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }

@@ -4,8 +4,8 @@ Maildir client library for Rust
 
 This library is composed of 2 layers, both no_std:
 
-- Low-level **I/O-free** coroutines: `async fn`s over [io-free](https://github.com/pimalaya/io-free), [io-fs](https://github.com/pimalaya/io-fs), [io-time](https://github.com/pimalaya/io-time) and [io-env](https://github.com/pimalaya/io-env) containing the whole Maildir logic, usable anywhere
-- High-level **commands** (`client` feature): `MaildirRun` and `MaildirRunAsync`, io-free's runners extended with every Maildir operation, called on the application's `app!` catalogue; the filesystem, the wall clock, the process id and the host name belong to its modules ([io-fs-std](https://github.com/pimalaya/io-fs-std), [io-time-std](https://github.com/pimalaya/io-time-std) and [io-env-std](https://github.com/pimalaya/io-env-std) are some)
+- Low-level **I/O-free** coroutines: `async fn`s over [io-free](https://github.com/io-free/io-free), [io-fs](https://github.com/io-free/io-fs), [io-time](https://github.com/io-free/io-time) and [io-env](https://github.com/io-free/io-env) containing the whole Maildir logic, usable anywhere
+- High-level **commands** (`client` feature): `MaildirRun` and `MaildirRunAsync`, io-free's runners extended with every Maildir operation, called on the application's `app!` catalogue; the filesystem, the wall clock, the process id and the host name belong to its modules ([io-fs-std](https://github.com/io-free/io-fs-std), [io-time-std](https://github.com/io-free/io-time-std) and [io-env-std](https://github.com/io-free/io-env-std) are some)
 
 The `std` feature adds the conversions between Maildir paths and std's paths.
 
@@ -40,7 +40,7 @@ Maildir is a de-facto format rather than an RFC, so this library implements it a
 
 ## Usage
 
-An application declares its catalogue once with io-free's `app!`, its filesystem, env and time modules from [io-fs-std](https://github.com/pimalaya/io-fs-std), [io-env-std](https://github.com/pimalaya/io-env-std) and [io-time-std](https://github.com/pimalaya/io-time-std) or its own, then calls the commands of `MaildirRun` on it, lending them the `MaildirSession` of its store:
+An application declares its catalogue once with io-free's `app!`, its filesystem, env and time modules from [io-fs-std](https://github.com/io-free/io-fs-std), [io-env-std](https://github.com/io-free/io-env-std) and [io-time-std](https://github.com/io-free/io-time-std) or its own, then calls the commands of `MaildirRun` on it, lending them the `MaildirSession` of its store:
 
 ```rust,ignore
 use io_free::app;

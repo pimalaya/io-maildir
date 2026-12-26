@@ -1,295 +1,148 @@
+//! # Flags remove
+//!
 //! I/O-free coroutine removing flags from a Maildir entry.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_free::app;
 //! use io_maildir::{
-//!     client::MaildirClient,
-//!     flag::{remove::MaildirFlagsRemove, MaildirFlag, MaildirFlags},
+//!     client::{MaildirRun, MaildirSession},
+//!     flag::{MaildirFlag, MaildirFlags},
 //! };
 //!
-//! let client = MaildirClient::new("/path/to/root");
-//! let maildir = client.load_maildir("inbox").unwrap();
+//! app! {
+//!     env: io_env_std;
+//!     fs: io_fs_std;
+//!     time: io_time_std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
 //!
 //! let flags = MaildirFlags::from_iter([MaildirFlag::Seen]);
-//! let coroutine = MaildirFlagsRemove::new(maildir, "1700000000.1.M0P1.host", flags);
-//! client.run(coroutine).unwrap();
+//! let id = "1700000000.1.M0P1.host";
+//! app.maildir_flags_remove(&session, &maildir, id, &flags).unwrap();
+//! # }
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
-use alloc::string::{String, ToString};
-
+use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    entry::locate::*,
-    flag::{MaildirFlags, has_foreign_info},
-    maildir::{Maildir, MaildirSubdir},
-    maildir_try,
+    coroutine::{MaildirFsError, MaildirIo},
+    dovecot::{dovecot_lookup, load::MaildirDovecotLoadError},
+    entry::locate::MaildirEntryLocateError,
+    flag::{MaildirFlags, add::flags_rename},
+    maildir::Maildir,
+    options::MaildirOptions,
     path::MaildirFsPath,
 };
 
-/// Failure causes during a [`MaildirFlagsRemove`] step.
-#[derive(Clone, Debug, Error)]
+/// Failure causes of [`maildir_flags_remove`].
+#[derive(Clone, Debug)]
 pub enum MaildirFlagsRemoveError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Maildir flags remove failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MaildirReply>),
-    /// The inner locate step failed.
-    #[error(transparent)]
-    Locate(#[from] MaildirEntryLocateError),
+    /// The keyword file could not be read.
+    Dovecot(MaildirDovecotLoadError),
+    /// The entry could not be located.
+    Locate(MaildirEntryLocateError),
     /// The entry carries an info section other than `2,<flags>`, such
     /// as an experimental `:1,` one, which a flag write would lose.
-    #[error("Maildir flags remove failed: entry {0} carries a non-flag info section")]
     ForeignInfo(MaildirFsPath),
+    /// The rename failed.
+    Fs(MaildirFsError),
 }
 
-/// Removes flags from a Maildir entry. Changed flags on `/new` entries
-/// are written using the same transition rules as add and set.
-#[derive(Debug)]
-pub struct MaildirFlagsRemove {
-    maildir: Maildir,
-    id: String,
-    flags: MaildirFlags,
-    state: State,
-}
-
-impl MaildirFlagsRemove {
-    /// Builds a coroutine removing flags from a Maildir entry.
-    pub fn new(maildir: Maildir, id: impl ToString, flags: MaildirFlags) -> Self {
-        let id = id.to_string();
-        Self {
-            state: State::Locate(MaildirEntryLocate::new(maildir.clone(), &id)),
-            maildir,
-            id,
-            flags,
-        }
-    }
-}
-
-impl MaildirCoroutine for MaildirFlagsRemove {
-    type Yield = MaildirYield;
-    type Return = Result<(), MaildirFlagsRemoveError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Locate(c), arg) => {
-                let out = maildir_try!(c, arg);
-
-                let separator = self.maildir.separator;
-                let name = out.path.file_name();
-                if name.is_some_and(|name| has_foreign_info(name, separator)) {
-                    let err = MaildirFlagsRemoveError::ForeignInfo(out.path);
-                    return MaildirCoroutineState::Complete(Err(err));
-                }
-
-                match out.subdir.clone() {
-                    MaildirSubdir::Tmp => {
-                        debug!("removed flags");
-                        MaildirCoroutineState::Complete(Ok(()))
-                    }
-                    MaildirSubdir::Cur | MaildirSubdir::New => {
-                        let original_flags = out.flags;
-                        let mut existing = original_flags.clone();
-                        existing.difference(&self.flags);
-                        if out.subdir == MaildirSubdir::New && existing == original_flags {
-                            debug!("removed flags");
-                            return MaildirCoroutineState::Complete(Ok(()));
-                        }
-                        let entry = self.maildir.entry(out.path.clone());
-                        let id = entry.id().unwrap_or(&self.id).to_string();
-                        let new_path = if out.subdir == MaildirSubdir::New && existing.is_empty() {
-                            self.maildir.new().join(&id)
-                        } else {
-                            cur_path_with_flags(&self.maildir, &id, &existing)
-                        };
-                        let pairs = vec![(out.path, new_path)];
-                        self.state = State::Rename;
-                        MaildirCoroutineState::Yielded(MaildirYield::WantsRename(pairs))
-                    }
-                }
-            }
-            (State::Rename, Some(MaildirReply::Rename)) => {
-                debug!("removed flags");
-                MaildirCoroutineState::Complete(Ok(()))
-            }
-            (_, arg) => {
-                let err = MaildirFlagsRemoveError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Locate(MaildirEntryLocate),
-    Rename,
-}
-
-impl fmt::Display for State {
+impl fmt::Display for MaildirFlagsRemoveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Locate(_) => f.write_str("locate message"),
-            Self::Rename => f.write_str("rename entry"),
+            Self::Dovecot(err) => fmt::Display::fmt(err, f),
+            Self::Locate(err) => fmt::Display::fmt(err, f),
+            Self::ForeignInfo(path) => write!(
+                f,
+                "Maildir flags remove failed: entry {path} carries a non-flag info section"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
         }
     }
 }
 
-fn cur_path_with_flags(maildir: &Maildir, id: &str, flags: &MaildirFlags) -> MaildirFsPath {
-    let mut name = String::from(id);
-    name.push(maildir.separator);
-    name.push_str("2,");
-    name.push_str(&flags.to_string());
-    maildir.cur().join(&name)
+impl Error for MaildirFlagsRemoveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Dovecot(err) => err.source(),
+            Self::Locate(err) => err.source(),
+            Self::Fs(err) => err.source(),
+            _ => None,
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::collections::{BTreeMap, BTreeSet};
+impl From<MaildirDovecotLoadError> for MaildirFlagsRemoveError {
+    fn from(err: MaildirDovecotLoadError) -> Self {
+        Self::Dovecot(err)
+    }
+}
 
-    use crate::flag::remove::*;
+impl From<MaildirEntryLocateError> for MaildirFlagsRemoveError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::Locate(err)
+    }
+}
 
-    fn maildir() -> Maildir {
-        Maildir::from_path("root")
+impl From<MaildirFsError> for MaildirFlagsRemoveError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
+}
+
+/// Removes `flags` from the entry `id` of `maildir`.
+///
+/// The custom keywords of `flags` are looked up as `options` say: the
+/// slot letters the `dovecot-keywords` file of `maildir` names them by
+/// are removed, a keyword it does not name being on no entry, so no
+/// slot is allocated; without the option they are dropped. A remove
+/// preserves every letter it does not name.
+///
+/// Entries in `/cur` are renamed with the remaining flags. A `/new`
+/// entry moves to `/cur` when its flags change to a nonempty set, and
+/// stays in `/new` with its plain logical ID when its flags are cleared.
+/// An unchanged entry and an entry in `/tmp` are left untouched, and a
+/// rename onto a name another entry holds fails rather than replace it.
+pub async fn maildir_flags_remove<V: MaildirIo>(
+    io: Io<V>,
+    maildir: &Maildir,
+    id: &str,
+    flags: &MaildirFlags,
+    options: &MaildirOptions,
+) -> Result<(), MaildirFlagsRemoveError> {
+    let mut flags = flags.clone();
+    let keywords = flags.drain_keywords();
+
+    if options.dovecot_keywords && !keywords.is_empty() {
+        let letters = dovecot_lookup(io, maildir, &keywords).await?;
+        flags.extend_letters(letters);
     }
 
-    #[test]
-    fn new_subdir_returns_noop_ok() {
-        let mut cor = MaildirFlagsRemove::new(maildir(), "abc", MaildirFlags::default());
+    let remove = |entry: &MaildirFlags| {
+        let mut left = entry.clone();
+        left.difference(&flags);
+        left
+    };
 
-        expect_wants_file_exists(&mut cor);
-
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), true);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        expect_complete_ok(&mut cor, Some(MaildirReply::FileExists(probes)));
-    }
-
-    #[test]
-    fn flagged_new_entry_removing_last_flag_stays_new_with_plain_name() {
-        let mut cor = MaildirFlagsRemove::new(
-            maildir(),
-            "abc",
-            MaildirFlags::from_iter([crate::flag::MaildirFlag::Flagged]),
-        );
-        expect_wants_file_exists(&mut cor);
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        assert!(matches!(
-            cor.resume(Some(MaildirReply::FileExists(probes))),
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_))
-        ));
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root/new"),
-            BTreeSet::from([MaildirFsPath::from("root/new/abc:2,F")]),
-        );
-        entries.insert(MaildirFsPath::from("root/cur"), BTreeSet::new());
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::files(entries)));
-        assert_eq!(
-            pairs,
-            alloc::vec![("root/new/abc:2,F".into(), "root/new/abc".into())]
-        );
-    }
-
-    #[test]
-    fn flagged_new_entry_preserves_remaining_flags_in_cur() {
-        let mut cor = MaildirFlagsRemove::new(
-            maildir(),
-            "abc",
-            MaildirFlags::from_iter([crate::flag::MaildirFlag::Flagged]),
-        );
-        expect_wants_file_exists(&mut cor);
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc"), false);
-        assert!(matches!(
-            cor.resume(Some(MaildirReply::FileExists(probes))),
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_))
-        ));
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root/new"),
-            BTreeSet::from([MaildirFsPath::from("root/new/abc:2,FSx")]),
-        );
-        entries.insert(MaildirFsPath::from("root/cur"), BTreeSet::new());
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::files(entries)));
-        assert_eq!(pairs[0].1, MaildirFsPath::from("root/cur/abc:2,Sx"));
-    }
-
-    #[test]
-    fn full_basename_uses_logical_id_once() {
-        let mut cor = MaildirFlagsRemove::new(
-            maildir(),
-            "abc:2,F",
-            MaildirFlags::from_iter([crate::flag::MaildirFlag::Flagged]),
-        );
-        expect_wants_file_exists(&mut cor);
-        let mut probes = BTreeMap::new();
-        probes.insert(MaildirFsPath::from("root/new/abc:2,F"), false);
-        probes.insert(MaildirFsPath::from("root/tmp/abc:2,F"), false);
-        assert!(matches!(
-            cor.resume(Some(MaildirReply::FileExists(probes))),
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(_))
-        ));
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root/new"), BTreeSet::new());
-        entries.insert(
-            MaildirFsPath::from("root/cur"),
-            BTreeSet::from([MaildirFsPath::from("root/cur/abc:2,F")]),
-        );
-        let pairs = expect_wants_rename(&mut cor, Some(MaildirReply::files(entries)));
-        assert_eq!(pairs[0].1, MaildirFsPath::from("root/cur/abc:2,"));
-    }
-
-    #[test]
-    fn unexpected_reply_returns_error() {
-        let mut cor = MaildirFlagsRemove::new(maildir(), "abc", MaildirFlags::default());
-        expect_wants_file_exists(&mut cor);
-
-        let err = expect_complete_err(&mut cor, Some(MaildirReply::DirCreate));
-        assert!(matches!(err, MaildirFlagsRemoveError::Locate(_)));
-    }
-
-    fn expect_wants_file_exists(cor: &mut MaildirFlagsRemove) {
-        match cor.resume(None) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsFileExists(_)) => {}
-            state => panic!("expected WantsFileExists, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_rename(
-        cor: &mut MaildirFlagsRemove,
-        arg: Option<MaildirReply>,
-    ) -> alloc::vec::Vec<(MaildirFsPath, MaildirFsPath)> {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsRename(pairs)) => pairs,
-            state => panic!("expected WantsRename, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut MaildirFlagsRemove, arg: Option<MaildirReply>) {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut MaildirFlagsRemove,
-        arg: Option<MaildirReply>,
-    ) -> MaildirFlagsRemoveError {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    flags_rename(
+        io,
+        maildir,
+        id,
+        remove,
+        MaildirFlagsRemoveError::ForeignInfo,
+    )
+    .await?;
+    debug!("removed flags");
+    Ok(())
 }

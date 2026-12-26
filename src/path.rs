@@ -1,3 +1,5 @@
+//! # Maildir paths
+//!
 //! Two path flavours used across the crate: literal filesystem paths
 //! ([`MaildirFsPath`]) and logical mailbox-hierarchy paths ([`MaildirPath`]).
 //! A [`crate::store::MaildirStore`] translates between them under its
@@ -6,6 +8,8 @@
 use core::fmt;
 
 use alloc::string::String;
+#[cfg(feature = "std")]
+use std::path::{Path, PathBuf};
 
 /// Forward-slash separated literal filesystem path.
 ///
@@ -116,9 +120,9 @@ impl From<&str> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
-impl From<std::path::PathBuf> for MaildirFsPath {
-    fn from(path: std::path::PathBuf) -> Self {
+#[cfg(feature = "std")]
+impl From<PathBuf> for MaildirFsPath {
+    fn from(path: PathBuf) -> Self {
         let s = path.to_string_lossy().into_owned();
         #[cfg(windows)]
         let s = s.replace('\\', "/");
@@ -126,9 +130,9 @@ impl From<std::path::PathBuf> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
-impl From<&std::path::Path> for MaildirFsPath {
-    fn from(path: &std::path::Path) -> Self {
+#[cfg(feature = "std")]
+impl From<&Path> for MaildirFsPath {
+    fn from(path: &Path) -> Self {
         let s = path.to_string_lossy().into_owned();
         #[cfg(windows)]
         let s = s.replace('\\', "/");
@@ -136,8 +140,8 @@ impl From<&std::path::Path> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
-impl From<MaildirFsPath> for std::path::PathBuf {
+#[cfg(feature = "std")]
+impl From<MaildirFsPath> for PathBuf {
     fn from(path: MaildirFsPath) -> Self {
         Self::from(path.0)
     }
@@ -149,10 +153,10 @@ impl AsRef<str> for MaildirFsPath {
     }
 }
 
-#[cfg(feature = "client")]
-impl AsRef<std::path::Path> for MaildirFsPath {
-    fn as_ref(&self) -> &std::path::Path {
-        std::path::Path::new(&self.0)
+#[cfg(feature = "std")]
+impl AsRef<Path> for MaildirFsPath {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
     }
 }
 

@@ -16,7 +16,8 @@ Everything below documents only what differs from the Pimalaya standards.
 The I/O-free coroutines are the featureless no_std core; every cargo feature only gates additional code and dependencies on top. Check the core stays no_std and each layer still builds:
 
 - no default features: the pure no_std core, no std, no filesystem, no parser.
-- client: the std-blocking driver over the filesystem.
+- client: the `MaildirRun` and `MaildirRunAsync` commands and the `MaildirSession`, no_std; the crate builds no host, the tests drive the coroutines by hand and run the commands on an `app!` catalogue over io-fs-std's filesystem module in a temporary directory, with io-env-std's and io-time-std's modules, dev-dependencies.
+- std: the conversions between `MaildirFsPath` and std's paths.
 - parser: mail-parser support exposing the parsed-entry helpers.
 - serde: forwards serde support to mail-parser.
 - all features: the default set, plus anything gated behind docsrs.

@@ -1,107 +1,58 @@
-//! Flag regression tests.
+//! # Flag regression tests
 //!
 //! Covers the new to cur transition a flag write owes an entry that is
 //! still in the new subdirectory, where a Maildir name has no info
 //! suffix to hold a flag.
 
-#![cfg(feature = "client")]
+#![cfg(all(feature = "client", feature = "std"))]
 
-use std::path::Path;
+mod on_disk;
+
+use std::fs;
 
 use io_maildir::{
-    client::MaildirClient,
+    client::MaildirRun,
     flag::{MaildirFlag, MaildirFlags},
-    maildir::{Maildir, MaildirSubdir},
+    maildir::Maildir,
     path::MaildirFsPath,
 };
 use tempfile::tempdir;
 
-fn eml() -> Vec<u8> {
-    [
-        "From: io-maildir test <test@example.org>",
-        "To: io-maildir test <test@example.org>",
-        "Subject: flag fix test",
-        "Date: Thu, 01 Jan 2026 00:00:00 +0000",
-        "",
-        "body",
-    ]
-    .join("\r\n")
-    .into_bytes()
+use crate::on_disk::OnDisk;
+
+fn setup(disk: &mut OnDisk) -> Maildir {
+    disk.app
+        .maildir_create(&disk.session, "inbox")
+        .expect("create inbox");
+    disk.app
+        .maildir_load(&disk.session, "inbox")
+        .expect("load inbox")
 }
 
-fn setup(client: &MaildirClient) -> Maildir {
-    client.create_maildir("inbox").expect("create inbox");
-    client.load_maildir("inbox").expect("load inbox")
-}
-
+/// A flag write renaming an entry onto a name another entry holds fails
+/// instead of replacing that entry: here `new/abc` and `cur/abc:2,S`,
+/// two files under one unique name, and adding Seen to the first would
+/// rename it onto the second.
 #[test]
-fn adding_a_flag_moves_the_entry_out_of_new() {
+fn a_flag_write_replaces_no_other_entry() {
     let _ = env_logger::try_init();
     let dir = tempdir().unwrap();
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
 
-    let client = MaildirClient::new(root);
-    let inbox = setup(&client);
+    let mut disk = OnDisk::new(root);
+    let inbox = setup(&mut disk);
 
-    let (id, path) = client
-        .store(
-            inbox.clone(),
-            MaildirSubdir::New,
-            MaildirFlags::default(),
-            eml(),
-        )
-        .expect("store message in new");
-    assert_eq!(path, inbox.new().join(&id));
+    let fresh = inbox.new().join("abc");
+    let other = inbox.cur().join("abc:2,S");
+    fs::write(fresh.as_str(), b"A").unwrap();
+    fs::write(other.as_str(), b"B").unwrap();
 
     let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    client
-        .add_flags(inbox.clone(), &id, seen)
-        .expect("add seen flag");
+    let added = disk
+        .app
+        .maildir_flags_add(&disk.session, &inbox, "abc", &seen);
 
-    assert!(
-        !Path::new(path.as_str()).exists(),
-        "the entry must leave new once it carries a flag",
-    );
-    let moved = inbox.cur().join(&format!("{id}:2,S"));
-    assert!(
-        Path::new(moved.as_str()).exists(),
-        "the entry must land in cur under its flags, got no {moved}",
-    );
-
-    // The id is what a caller stored, so it has to survive the move.
-    let (located, subdir, flags) = client.locate(inbox, &id).expect("locate moved entry");
-    assert_eq!(located, moved);
-    assert_eq!(subdir, MaildirSubdir::Cur);
-    assert!(flags.contains(&MaildirFlag::Seen));
-}
-
-#[test]
-fn removing_an_absent_flag_leaves_the_entry_in_new() {
-    let _ = env_logger::try_init();
-    let dir = tempdir().unwrap();
-    let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
-
-    let client = MaildirClient::new(root);
-    let inbox = setup(&client);
-
-    let (id, path) = client
-        .store(
-            inbox.clone(),
-            MaildirSubdir::New,
-            MaildirFlags::default(),
-            eml(),
-        )
-        .expect("store message in new");
-
-    let seen = MaildirFlags::from_iter([MaildirFlag::Seen]);
-    client
-        .remove_flags(inbox.clone(), &id, seen)
-        .expect("remove seen flag");
-
-    assert!(
-        Path::new(path.as_str()).exists(),
-        "a write that clears nothing must leave the entry unread in new",
-    );
-    let (_, subdir, _) = client.locate(inbox, &id).expect("locate entry");
-    assert_eq!(subdir, MaildirSubdir::New);
+    assert!(added.is_err(), "the write replaced another entry");
+    assert_eq!(fs::read(other.as_str()).unwrap(), b"B");
+    assert_eq!(fs::read(fresh.as_str()).unwrap(), b"A");
 }

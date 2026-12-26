@@ -1,447 +1,255 @@
+//! # Maildir list
+//!
 //! I/O-free coroutine listing every Maildir reachable from a store's
 //! root.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::{client::MaildirClient, maildir::list::MaildirList};
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_free::app;
+//! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
-//! let client = MaildirClient::new("/path/to/root");
+//! app! {
+//!     env: io_env_std;
+//!     fs: io_fs_std;
+//!     time: io_time_std;
+//! }
 //!
-//! let coroutine = MaildirList::new(&client.store);
-//! let maildirs = client.run(coroutine).unwrap();
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
 //!
-//! for maildir in &maildirs {
+//! for maildir in app.maildir_list(&session).unwrap().maildirs {
 //!     println!("{}", maildir.path());
 //! }
+//! # }
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt};
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
-use log::debug;
-use thiserror::Error;
+use io_free::io::Io;
+use io_fs::{FsAsk, FsError, dir::FsDirEntry, path::FsKind};
+use log::{debug, warn};
 
 use crate::{
-    coroutine::*,
+    coroutine::{MaildirFsError, MaildirIo, at, is_kind},
     maildir::{CUR, Maildir, NEW, TMP},
     path::MaildirFsPath,
     store::MaildirStore,
 };
 
-/// Failure causes during a [`MaildirList`] step.
-#[derive(Clone, Debug, Error)]
+/// Failure causes of [`maildir_list`].
+#[derive(Clone, Debug)]
 pub enum MaildirListError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Maildir list failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MaildirReply>),
+    /// The host interrupted a request.
+    Fs(MaildirFsError),
 }
 
-/// Lists every Maildir reachable from a store's root.
+impl fmt::Display for MaildirListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MaildirListError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MaildirFsError> for MaildirListError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
+}
+
+/// The Maildirs [`maildir_list`] found, and the folders it could not
+/// read.
+#[derive(Clone, Debug, Default)]
+pub struct MaildirListing {
+    /// The Maildirs found.
+    pub maildirs: BTreeSet<Maildir>,
+    /// The folders and folder links that could not be read, in walk
+    /// order.
+    pub unreadable: Vec<MaildirUnreadableFolder>,
+}
+
+/// A folder or folder link [`maildir_list`] could not read.
+#[derive(Clone, Debug)]
+pub struct MaildirUnreadableFolder {
+    /// The folder, or the link, that could not be read.
+    pub path: MaildirFsPath,
+    /// The failure, naming the path.
+    pub error: MaildirFsError,
+}
+
+/// Lists every Maildir reachable from the root of `store`.
 ///
 /// Default layout (`store.maildirpp == false`) is fs: subfolders are
 /// real nested directories, each with its own cur/new/tmp, and the
-/// coroutine recurses through the whole tree (plain Maildir is the
-/// no-subfolders degenerate case). With `store.maildirpp == true` it
-/// switches to the flat layout where the root is itself INBOX and
-/// subfolders are dot-prefixed siblings of cur/new/tmp at the root (no
-/// recursion).
-#[derive(Debug)]
-pub struct MaildirList {
-    state: State,
-    maildirpp: bool,
-    separator: char,
-}
+/// walk reads the whole tree, one folder at a time (plain Maildir is
+/// the no-subfolders degenerate case). With `store.maildirpp == true`
+/// the root is itself INBOX and subfolders are dot-prefixed siblings of
+/// cur/new/tmp at the root, with no recursion.
+///
+/// A folder is a Maildir when it holds the directories cur, new and tmp,
+/// read from its own listing, or probed one by one when it is not read
+/// (a Maildir++ subfolder) or cannot be. Only the children that are
+/// directories (a symbolic link to one included) are walked, so the
+/// plain files a store holds beside its folders are skipped.
+///
+/// A folder that cannot be read is returned in
+/// [`MaildirListing::unreadable`], and the walk goes on past it; a
+/// folder gone when read is no failure. A symbolic link to a folder the
+/// walk already reached (an ancestor included) is skipped with a
+/// warning, so a link back to the root lists nothing twice. Only an
+/// interruption ends the walk.
+pub async fn maildir_list<V: MaildirIo>(
+    io: Io<V>,
+    store: &MaildirStore,
+) -> Result<MaildirListing, MaildirListError> {
+    let separator = store.separator;
+    let mut listing = MaildirListing::default();
+    let mut reached = BTreeSet::new();
+    let mut pending = BTreeSet::from([store.root.clone()]);
 
-impl MaildirList {
-    /// Builds a coroutine listing every Maildir reachable from
-    /// `store`'s root, following the store's layout flag.
-    pub fn new(store: &MaildirStore) -> Self {
-        Self {
-            state: State::Start {
-                root: store.root.clone(),
-            },
-            maildirpp: store.maildirpp,
-            separator: store.separator,
-        }
-    }
-}
+    while !pending.is_empty() {
+        let mut next = BTreeSet::new();
 
-impl MaildirCoroutine for MaildirList {
-    type Yield = MaildirYield;
-    type Return = Result<BTreeSet<Maildir>, MaildirListError>;
+        for folder in pending {
+            let unreadable = &mut listing.unreadable;
+            let entries = read_folder(io, &folder, &mut reached, unreadable).await?;
 
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Start { root }, None) => {
-                let pending = BTreeSet::from_iter([mem::take(root)]);
-                self.state = State::Read {
-                    probe_pending: true,
-                    found: BTreeSet::new(),
-                };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(pending))
-            }
-            (
-                State::Read {
-                    probe_pending,
-                    found,
-                },
-                Some(MaildirReply::DirRead(entries)),
-            ) => {
-                let probe_pending = *probe_pending;
-                let found = mem::take(found);
-                let maildirpp = self.maildirpp;
+            let is_maildir = match &entries {
+                Some(entries) => holds_subdirs(entries),
+                None => probe_subdirs(io, &folder).await?,
+            };
 
-                let mut candidates = BTreeSet::new();
-                let mut next_pending = BTreeSet::new();
+            for entry in entries.unwrap_or_default() {
+                let name = entry.name.as_str();
 
-                if probe_pending {
-                    candidates.extend(entries.keys().cloned());
+                if name == CUR || name == NEW || name == TMP {
+                    continue;
                 }
 
-                for (_dir, names) in entries {
-                    for path in names.into_keys() {
-                        let Some(name) = path.file_name() else {
-                            continue;
-                        };
+                if store.maildirpp != name.starts_with('.') {
+                    continue;
+                }
 
-                        if name == CUR || name == NEW || name == TMP {
-                            continue;
-                        }
+                let child = folder.join(name);
 
-                        // Maildir++ keeps only dot-prefixed children
-                        // (subfolders); fs skips dot-prefixed children
-                        // (hidden).
-                        let dotted = name.starts_with('.');
-                        if maildirpp != dotted {
-                            continue;
-                        }
-
-                        candidates.insert(path.clone());
-                        if !maildirpp {
-                            next_pending.insert(path);
-                        }
+                if store.maildirpp {
+                    if probe_subdirs(io, &child).await? {
+                        let root = child;
+                        listing.maildirs.insert(Maildir { root, separator });
                     }
+                } else if entry.kind == FsKind::Dir {
+                    next.insert(child);
                 }
-
-                if candidates.is_empty() {
-                    debug!("listed {} maildirs", found.len());
-                    return MaildirCoroutineState::Complete(Ok(found));
-                }
-
-                let mut markers = BTreeMap::new();
-                for cand in &candidates {
-                    markers.insert(cand.join(CUR), cand.clone());
-                    markers.insert(cand.join(NEW), cand.clone());
-                    markers.insert(cand.join(TMP), cand.clone());
-                }
-                // NOTE: a store holds plain files beside its folders
-                // (dovecot-uidlist, dovecot-keywords), so a child is
-                // probed before it is read as a directory.
-                let mut probes: BTreeSet<MaildirFsPath> = markers.keys().cloned().collect();
-                probes.extend(next_pending.iter().cloned());
-
-                self.state = State::Probe {
-                    markers,
-                    next_pending,
-                    found,
-                };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirExists(probes))
             }
-            (
-                State::Probe {
-                    markers,
-                    next_pending,
-                    found,
-                },
-                Some(MaildirReply::DirExists(probes)),
-            ) => {
-                let markers = mem::take(markers);
-                let mut next_pending = mem::take(next_pending);
-                next_pending.retain(|path| probes.get(path).copied().unwrap_or(false));
-                let mut found = mem::take(found);
 
-                let mut hits: BTreeMap<MaildirFsPath, u8> = BTreeMap::new();
-                for (marker, candidate) in markers {
-                    if probes.get(&marker).copied().unwrap_or(false) {
-                        *hits.entry(candidate).or_insert(0) += 1;
-                    }
-                }
-
-                for (candidate, count) in hits {
-                    if count == 3 {
-                        let separator = self.separator;
-                        found.insert(Maildir {
-                            root: candidate,
-                            separator,
-                        });
-                    }
-                }
-
-                if next_pending.is_empty() {
-                    debug!("listed {} maildirs", found.len());
-                    return MaildirCoroutineState::Complete(Ok(found));
-                }
-
-                self.state = State::Read {
-                    probe_pending: false,
-                    found,
-                };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(next_pending))
-            }
-            (_, arg) => {
-                let err = MaildirListError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
+            if is_maildir {
+                let root = folder;
+                listing.maildirs.insert(Maildir { root, separator });
             }
         }
+
+        pending = next;
     }
+
+    debug!("listed {} maildirs", listing.maildirs.len());
+    Ok(listing)
 }
 
-#[derive(Debug)]
-enum State {
-    Start {
-        root: MaildirFsPath,
-    },
-    Read {
-        probe_pending: bool,
-        found: BTreeSet<Maildir>,
-    },
-    Probe {
-        markers: BTreeMap<MaildirFsPath, MaildirFsPath>,
-        next_pending: BTreeSet<MaildirFsPath>,
-        found: BTreeSet<Maildir>,
-    },
+/// The entries of the folder `path` for the walk, `reached` holding the
+/// canonical folders walked so far; `None` when it cannot be read.
+///
+/// A folder that cannot be read and a folder link that cannot be
+/// resolved go to `unreadable`, and a link to a folder already reached
+/// is left out with a warning. A missing folder holds nothing.
+async fn read_folder<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+    reached: &mut BTreeSet<String>,
+    unreadable: &mut Vec<MaildirUnreadableFolder>,
+) -> Result<Option<Vec<FsDirEntry>>, MaildirFsError> {
+    match io.path_canonicalize(path.as_str()).await {
+        Ok(canonical) => {
+            reached.insert(canonical);
+        }
+        Err(FsError::Interrupted) => return Err(at(path)(FsError::Interrupted)),
+        Err(_) => {}
+    }
+
+    let entries = match io.dir_read(path.as_str()).await {
+        Ok(entries) => entries,
+        Err(FsError::NotFound) => return Ok(Some(Vec::new())),
+        Err(FsError::Interrupted) => return Err(at(path)(FsError::Interrupted)),
+        Err(err) => {
+            debug!("skip folder {path}: {err}");
+            let error = MaildirFsError::new(path.clone(), err);
+            let path = path.clone();
+            unreadable.push(MaildirUnreadableFolder { path, error });
+            return Ok(None);
+        }
+    };
+
+    let mut kept = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        if entry.link && entry.kind == FsKind::Dir {
+            let child = path.join(&entry.name);
+
+            match io.path_canonicalize(child.as_str()).await {
+                Ok(target) if reached.insert(target.clone()) => {}
+                Ok(target) => {
+                    warn!("skip folder {child}: it links to {target}, already listed");
+                    continue;
+                }
+                Err(FsError::Interrupted) => return Err(at(&child)(FsError::Interrupted)),
+                Err(err) => {
+                    debug!("skip folder {child}: {err}");
+                    let error = MaildirFsError::new(child.clone(), err);
+                    unreadable.push(MaildirUnreadableFolder { path: child, error });
+                    continue;
+                }
+            }
+        }
+
+        kept.push(entry);
+    }
+
+    Ok(Some(kept))
 }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start { .. } => f.write_str("start"),
-            Self::Read { .. } => f.write_str("read root"),
-            Self::Probe { .. } => f.write_str("probe maildirs"),
-        }
-    }
+/// Whether `entries` hold the directories cur, new and tmp.
+fn holds_subdirs(entries: &[FsDirEntry]) -> bool {
+    let subdir = |name| {
+        let mut entries = entries.iter();
+        entries.any(|entry| entry.name == name && entry.kind == FsKind::Dir)
+    };
+
+    subdir(CUR) && subdir(NEW) && subdir(TMP)
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::maildir::list::*;
-
-    fn fs_store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: false,
-            separator: ':',
+/// Whether the folder `path` holds the directories cur, new and tmp,
+/// each probed.
+async fn probe_subdirs<V: MaildirIo>(
+    io: Io<V>,
+    path: &MaildirFsPath,
+) -> Result<bool, MaildirFsError> {
+    for subdir in [CUR, NEW, TMP] {
+        if !is_kind(io, &path.join(subdir), FsKind::Dir).await? {
+            return Ok(false);
         }
     }
 
-    fn maildirpp_store() -> MaildirStore {
-        MaildirStore {
-            root: MaildirFsPath::from("root"),
-            maildirpp: true,
-            separator: ':',
-        }
-    }
-
-    fn children<const N: usize>(names: [&str; N]) -> BTreeMap<MaildirFsPath, MaildirFileKind> {
-        let names = names.into_iter();
-        names
-            .map(|name| (MaildirFsPath::from(name), MaildirFileKind::Dir))
-            .collect()
-    }
-
-    #[test]
-    fn empty_root_returns_empty() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root"), children([]));
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        let reply = probes.into_iter().map(|p| (p, false)).collect();
-
-        let out = expect_complete_ok(&mut cor, Some(MaildirReply::DirExists(reply)));
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn root_is_a_maildir_returns_root() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root"), children([]));
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        let reply = probes.into_iter().map(|p| (p, true)).collect();
-
-        let out = expect_complete_ok(&mut cor, Some(MaildirReply::DirExists(reply)));
-        assert_eq!(out.len(), 1);
-        assert!(out.contains(&Maildir::from_path("root")));
-    }
-
-    #[test]
-    fn fs_recurses_into_nested_subfolders() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root"), children(["root/Foo"]));
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        let reply = probes.into_iter().map(|p| (p, true)).collect();
-
-        let next = expect_wants_dir_read(&mut cor, Some(MaildirReply::DirExists(reply)));
-        assert!(next.contains(&MaildirFsPath::from("root/Foo")));
-
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root/Foo"), children(["root/Foo/Bar"]));
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        let reply = probes.into_iter().map(|p| (p, true)).collect();
-
-        let next = expect_wants_dir_read(&mut cor, Some(MaildirReply::DirExists(reply)));
-        assert!(next.contains(&MaildirFsPath::from("root/Foo/Bar")));
-
-        let mut entries = BTreeMap::new();
-        entries.insert(MaildirFsPath::from("root/Foo/Bar"), children([]));
-
-        let out = expect_complete_ok(&mut cor, Some(MaildirReply::DirRead(entries)));
-        let names: Vec<_> = out.iter().map(|m| m.path().as_str()).collect();
-        assert!(names.contains(&"root"));
-        assert!(names.contains(&"root/Foo"));
-        assert!(names.contains(&"root/Foo/Bar"));
-        assert_eq!(out.len(), 3);
-    }
-
-    #[test]
-    fn fs_skips_dotted_children() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root"),
-            children(["root/.Hidden", "root/Sent"]),
-        );
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        assert!(!probes.iter().any(|p| p.as_str().contains(".Hidden")));
-        assert!(probes.iter().any(|p| p.as_str().contains("Sent")));
-    }
-
-    #[test]
-    fn fs_reads_only_the_children_that_are_directories() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root"),
-            children(["root/Foo", "root/dovecot-uidlist"]),
-        );
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        assert!(probes.contains(&MaildirFsPath::from("root/dovecot-uidlist")));
-
-        let reply = probes
-            .into_iter()
-            .map(|p| {
-                let dir = !p.as_str().contains("dovecot-uidlist");
-                (p, dir)
-            })
-            .collect();
-
-        let next = expect_wants_dir_read(&mut cor, Some(MaildirReply::DirExists(reply)));
-        assert_eq!(next, BTreeSet::from_iter([MaildirFsPath::from("root/Foo")]));
-    }
-
-    #[test]
-    fn maildirpp_keeps_only_dotted_children_no_recursion() {
-        let mut cor = MaildirList::new(&maildirpp_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root"),
-            children(["root/.Sent", "root/Other"]),
-        );
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        assert!(probes.iter().any(|p| p.as_str() == "root/cur"));
-        assert!(probes.iter().any(|p| p.as_str() == "root/.Sent/cur"));
-        assert!(!probes.iter().any(|p| p.as_str().contains("Other")));
-
-        let reply = probes.into_iter().map(|p| (p, true)).collect();
-        let out = expect_complete_ok(&mut cor, Some(MaildirReply::DirExists(reply)));
-        assert_eq!(out.len(), 2);
-        assert!(out.contains(&Maildir::from_path("root")));
-        assert!(out.contains(&Maildir::from_path("root/.Sent")));
-    }
-
-    #[test]
-    fn cur_new_tmp_are_not_candidates() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            MaildirFsPath::from("root"),
-            children(["root/cur", "root/new", "root/tmp"]),
-        );
-
-        let probes = expect_wants_dir_exists(&mut cor, Some(MaildirReply::DirRead(entries)));
-        assert_eq!(probes.len(), 3);
-        assert!(probes.iter().all(|p| p.parent() == Some("root")));
-    }
-
-    #[test]
-    fn unexpected_reply_returns_error() {
-        let mut cor = MaildirList::new(&fs_store());
-        expect_wants_dir_read(&mut cor, None);
-
-        let err = expect_complete_err(&mut cor, Some(MaildirReply::DirCreate));
-        assert!(matches!(err, MaildirListError::UnexpectedArg(_)));
-    }
-
-    fn expect_wants_dir_read(
-        cor: &mut MaildirList,
-        arg: Option<MaildirReply>,
-    ) -> BTreeSet<MaildirFsPath> {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirRead(paths)) => paths,
-            state => panic!("expected WantsDirRead, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_dir_exists(
-        cor: &mut MaildirList,
-        arg: Option<MaildirReply>,
-    ) -> BTreeSet<MaildirFsPath> {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsDirExists(paths)) => paths,
-            state => panic!("expected WantsDirExists, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut MaildirList, arg: Option<MaildirReply>) -> BTreeSet<Maildir> {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Ok(found)) => found,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut MaildirList, arg: Option<MaildirReply>) -> MaildirListError {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    Ok(true)
 }

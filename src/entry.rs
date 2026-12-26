@@ -1,32 +1,89 @@
+//! # Maildir entries
+//!
 //! Maildir entries: the [`MaildirEntry`] lightweight handle and the
 //! [`MaildirFullEntry`] body-carrying entry.
 //!
 //! The I/O-free coroutines for the delivery protocol and the entry
-//! lifecycle (store, get, list, locate, copy, move) live in the
-//! submodules next to this file, alongside the RFC 5322 header helpers
-//! under [`headers`].
+//! lifecycle (store, get, read, list, locate, copy, move, delete) live
+//! in the submodules next to this file, alongside the RFC 5322 header
+//! helpers under [`headers`].
 
 pub mod copy;
+pub mod delete;
 pub mod get;
 pub mod headers;
 pub mod list;
 pub mod locate;
 pub mod locate_many;
 pub mod r#move;
+pub mod read;
 pub mod store;
 
 use core::{
     fmt::Write as _,
     hash::{Hash, Hasher},
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 use alloc::{string::String, vec::Vec};
+use io_env::EnvAsk;
+use io_free::io::Io;
+use io_time::TimeAsk;
 
-use crate::{flag::MaildirFlags, maildir::SEPARATOR, path::MaildirFsPath};
+use crate::{coroutine::MaildirIo, flag::MaildirFlags, maildir::SEPARATOR, path::MaildirFsPath};
 
 /// How many times the subdirectories are read while a name they list
 /// turns out gone, before a listing or a lookup gives up.
 pub(crate) const MAX_DIR_READS: u8 = 3;
+
+/// The count of names drawn in this process, every coroutine included,
+/// so no two get the same counter.
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// The inputs a delivered entry is named after: the same inputs give the
+/// same name.
+///
+/// [`MaildirUnique::ask`] asks them of the host when the coroutine names
+/// the file, the counter drawn from one process-wide count, which keeps
+/// two deliveries of one clock tick apart.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct MaildirUnique {
+    /// The wall clock, as the time since the Unix epoch.
+    pub(crate) time: Duration,
+    /// The id of the delivering process.
+    pub(crate) pid: u32,
+    /// A number given to no other delivery of the process.
+    pub(crate) counter: u32,
+    /// The host name.
+    pub(crate) hostname: String,
+}
+
+impl MaildirUnique {
+    /// Asks the inputs of the next name: the host's wall clock, its
+    /// process id and its name, the counter drawn between the two.
+    ///
+    /// A host whose clock reads before the Unix epoch answers the epoch,
+    /// and one whose name is not valid UTF-8 an empty name.
+    pub(crate) async fn ask<V: MaildirIo>(io: Io<V>) -> Self {
+        let time = io.wall().await;
+        let pid = io.env_pid_get().await;
+        let counter = counter_draw();
+        let hostname = io.env_hostname_get().await;
+
+        Self {
+            time,
+            pid,
+            counter,
+            hostname,
+        }
+    }
+}
+
+/// Draws the next counter of the process.
+fn counter_draw() -> u32 {
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Returns `true` when no file name of a Maildir whose info separator
 /// is `separator` can hold `c`: NUL and `/` anywhere, and `\` and `:`
@@ -46,14 +103,14 @@ pub(crate) fn is_reserved(c: char, separator: char) -> bool {
 /// Used by the store, copy and move coroutines so a relocated entry
 /// never reuses the source basename, which may carry foreign,
 /// folder-specific metadata such as mbsync's `,U=<uid>` infix.
-pub(crate) fn mint_id(
-    secs: u64,
-    nanos: u32,
-    pid: u32,
-    counter: u32,
-    hostname: &str,
-    separator: char,
-) -> String {
+pub(crate) fn mint_id(unique: &MaildirUnique, separator: char) -> String {
+    let MaildirUnique {
+        time,
+        pid,
+        counter,
+        hostname,
+    } = unique;
+    let (secs, nanos) = (time.as_secs(), time.subsec_nanos());
     let mut id = format!("{secs}.#{counter:x}M{nanos}P{pid}.");
 
     for c in hostname.chars() {
@@ -102,20 +159,6 @@ impl MaildirFullEntry {
     /// Returns the raw body bytes.
     pub fn contents(&self) -> &[u8] {
         &self.contents
-    }
-
-    /// Parses the full message, headers and body, with mail-parser.
-    #[cfg(feature = "parser")]
-    pub fn parsed(&self) -> Option<mail_parser::Message<'_>> {
-        mail_parser::MessageParser::new().parse(&self.contents)
-    }
-
-    /// Parses only the minimal headers with mail-parser.
-    #[cfg(feature = "parser")]
-    pub fn headers(&self) -> Option<mail_parser::Message<'_>> {
-        mail_parser::MessageParser::new()
-            .with_minimal_headers()
-            .parse(&self.contents)
     }
 }
 
@@ -193,5 +236,51 @@ impl From<MaildirFsPath> for MaildirEntry {
 impl From<MaildirEntry> for MaildirFsPath {
     fn from(entry: MaildirEntry) -> Self {
         entry.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use crate::entry::{MaildirUnique, counter_draw, mint_id};
+
+    /// Fixed inputs of a name, every one distinct.
+    fn unique(hostname: &str) -> MaildirUnique {
+        MaildirUnique {
+            time: Duration::new(1, 2),
+            pid: 3,
+            counter: 4,
+            hostname: hostname.into(),
+        }
+    }
+
+    #[test]
+    fn two_draws_never_share_a_counter() {
+        let first = counter_draw();
+        let second = counter_draw();
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_name_is_made_of_the_answers_alone() {
+        assert_eq!(mint_id(&unique("host"), ':'), "1.#4M2P3.host");
+        assert_eq!(mint_id(&unique("host"), ':'), "1.#4M2P3.host");
+    }
+
+    #[test]
+    fn the_name_escapes_the_separator_of_its_maildir() {
+        assert_eq!(mint_id(&unique("a;b"), ':'), "1.#4M2P3.a;b");
+        assert_eq!(mint_id(&unique("a;b"), ';'), "1.#4M2P3.a_b");
+    }
+
+    #[test]
+    fn a_hostname_adds_no_path_segment_nor_info_section_to_the_name() {
+        let name = mint_id(&unique("mail/host:25\0x"), ':');
+        assert_eq!(name, "1.#4M2P3.mail\\057host\\07225\\000x");
+
+        let name = mint_id(&unique("mail/host:25\0x;y\\z"), ';');
+        assert_eq!(name, "1.#4M2P3.mail_host_25_x_y_z");
     }
 }

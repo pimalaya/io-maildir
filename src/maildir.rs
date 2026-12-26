@@ -1,16 +1,22 @@
+//! # Maildir directories
+//!
 //! Maildir directory structure: the [`Maildir`] handle over a
 //! cur/new/tmp tree, the [`MaildirSubdir`] enum naming its three
 //! subdirectories and the [`MaildirError`] validation error.
 //!
 //! The I/O-free coroutines managing the tree live in the submodules
-//! next to this file: [`create`], [`delete`], [`list`] and [`rename`].
+//! next to this file: [`create`], [`delete`], [`list`], [`load`] and
+//! [`rename`]; [`resolve`] reads a mailbox argument into a Maildir.
 
 pub mod create;
 pub mod delete;
 pub mod list;
+pub mod load;
 pub mod rename;
+pub mod resolve;
 
 use core::{
+    error::Error,
     fmt,
     hash::{Hash, Hasher},
     str::FromStr,
@@ -18,23 +24,7 @@ use core::{
 
 use alloc::string::String;
 
-use thiserror::Error;
-
 use crate::{entry::MaildirEntry, path::MaildirFsPath};
-
-/// Failure causes when validating a Maildir on disk.
-#[derive(Clone, Debug, Error)]
-pub enum MaildirError {
-    /// The resolved path exists but is not a directory.
-    #[error("path {0} is not a directory")]
-    NotDir(MaildirFsPath),
-    /// One of the cur/new/tmp subdirectories is missing.
-    #[error("missing {0}/ subdirectory at Maildir {1}")]
-    MissingSubdir(&'static str, MaildirFsPath),
-    /// A subdirectory name is none of cur, new or tmp.
-    #[error("invalid Maildir subdir {0:?}: expected cur, new or tmp")]
-    InvalidSubdir(String),
-}
 
 /// Name of the `cur` subdirectory, holding entries already seen by a
 /// client.
@@ -45,6 +35,34 @@ pub const NEW: &str = "new";
 pub const TMP: &str = "tmp";
 /// Default character between the id of an entry and its info section.
 pub const SEPARATOR: char = ':';
+
+/// Failure causes when validating a Maildir on disk.
+#[derive(Clone, Debug)]
+pub enum MaildirError {
+    /// The resolved path exists but is not a directory.
+    NotDir(MaildirFsPath),
+    /// One of the cur/new/tmp subdirectories is missing.
+    MissingSubdir(&'static str, MaildirFsPath),
+    /// A subdirectory name is none of cur, new or tmp.
+    InvalidSubdir(String),
+}
+
+impl fmt::Display for MaildirError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDir(path) => write!(f, "path {path} is not a directory"),
+            Self::MissingSubdir(subdir, path) => {
+                write!(f, "missing {subdir}/ subdirectory at Maildir {path}")
+            }
+            Self::InvalidSubdir(name) => write!(
+                f,
+                "invalid Maildir subdir {name:?}: expected cur, new or tmp"
+            ),
+        }
+    }
+}
+
+impl Error for MaildirError {}
 
 /// One of the three Maildir subdirectories: cur, new, tmp.
 #[derive(Clone, Debug, Eq, PartialEq)]

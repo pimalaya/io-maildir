@@ -1,3 +1,5 @@
+//! # Entry headers
+//!
 //! RFC 5322 header helpers: extract keyword headers, strip arbitrary
 //! headers, inject a header after `Date:`.
 
@@ -8,12 +10,14 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::flag::KeywordHeader;
+use log::warn;
+
+use crate::flag::{KeywordHeader, is_valid_keyword};
 
 /// Extracts values from `header`, splitting on `header.separator()`.
 ///
 /// Case-insensitive lookup; respects RFC 5322 line folding.
-pub fn extract_keywords_header(bytes: &[u8], header: KeywordHeader) -> Vec<String> {
+pub(crate) fn extract_keywords_header(bytes: &[u8], header: KeywordHeader) -> Vec<String> {
     let mut out = Vec::new();
     let name = header.header_name();
 
@@ -44,7 +48,7 @@ pub fn extract_keywords_header(bytes: &[u8], header: KeywordHeader) -> Vec<Strin
 
 /// Removes every header whose name (case-insensitively) matches one
 /// of `names`. Preserves CRLF / LF terminators.
-pub fn strip_headers(bytes: &[u8], names: &[&str]) -> Vec<u8> {
+pub(crate) fn strip_headers(bytes: &[u8], names: &[&str]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = 0;
     let header_end = find_header_end(bytes);
@@ -53,11 +57,11 @@ pub fn strip_headers(bytes: &[u8], names: &[&str]) -> Vec<u8> {
         let line_end = find_line_end(bytes, cursor);
         let (logical, next) = read_unfolded(bytes, cursor, line_end, header_end);
 
-        if let Some(name) = header_name(&logical) {
-            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                cursor = next;
-                continue;
-            }
+        if let Some(name) = header_name(&logical)
+            && names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            cursor = next;
+            continue;
         }
 
         out.extend_from_slice(&bytes[cursor..next]);
@@ -71,7 +75,7 @@ pub fn strip_headers(bytes: &[u8], names: &[&str]) -> Vec<u8> {
 /// Inserts `name: value` after the existing `Date:` header, or at the
 /// top of the header block otherwise. Matches the message's existing
 /// EOL style (CRLF / LF).
-pub fn inject_header(bytes: &[u8], name: &str, value: &str) -> Vec<u8> {
+pub(crate) fn inject_header(bytes: &[u8], name: &str, value: &str) -> Vec<u8> {
     let crlf = uses_crlf(bytes);
     let eol: &[u8] = if crlf { b"\r\n" } else { b"\n" };
 
@@ -88,14 +92,14 @@ pub fn inject_header(bytes: &[u8], name: &str, value: &str) -> Vec<u8> {
         let line_end = find_line_end(bytes, cursor);
         let (logical, next) = read_unfolded(bytes, cursor, line_end, header_end);
 
-        if let Some(hname) = header_name(&logical) {
-            if hname.eq_ignore_ascii_case("Date") {
-                let mut out = Vec::with_capacity(bytes.len() + payload.len());
-                out.extend_from_slice(&bytes[..next]);
-                out.extend_from_slice(&payload);
-                out.extend_from_slice(&bytes[next..]);
-                return out;
-            }
+        if let Some(hname) = header_name(&logical)
+            && hname.eq_ignore_ascii_case("Date")
+        {
+            let mut out = Vec::with_capacity(bytes.len() + payload.len());
+            out.extend_from_slice(&bytes[..next]);
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(&bytes[next..]);
+            return out;
         }
 
         cursor = next;
@@ -105,6 +109,47 @@ pub fn inject_header(bytes: &[u8], name: &str, value: &str) -> Vec<u8> {
     out.extend_from_slice(&payload);
     out.extend_from_slice(bytes);
     out
+}
+
+/// Injects `keywords` into `bytes` as a `header` line, after `Date:`,
+/// joined by the header's separator.
+///
+/// A keyword that would not read back from the header (one
+/// [`is_valid_keyword`] refuses, or holding the header's separator) is
+/// dropped with a warning: it would split into several corrupted ones,
+/// or into header lines, so dropping beats corrupting. With no keyword
+/// left, `bytes` are given back as they are.
+pub(crate) fn inject_keywords(
+    bytes: Vec<u8>,
+    header: KeywordHeader,
+    keywords: &[String],
+) -> Vec<u8> {
+    let separator = header.separator();
+    let name = header.header_name();
+
+    let safe: Vec<&str> = keywords
+        .iter()
+        .filter(|k| {
+            if is_valid_keyword(k) && !k.contains(separator) {
+                true
+            } else {
+                warn!("keyword {k:?} would not read back from the {name} header, dropping it");
+                false
+            }
+        })
+        .map(String::as_str)
+        .collect();
+
+    if safe.is_empty() {
+        return bytes;
+    }
+
+    let joint = match separator {
+        ' ' => " ",
+        _ => ", ",
+    };
+
+    inject_header(&bytes, name, &safe.join(joint))
 }
 
 fn find_line_end(bytes: &[u8], start: usize) -> usize {
@@ -217,7 +262,15 @@ fn uses_crlf(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::entry::headers::*;
+    use alloc::{
+        string::{String, ToString},
+        vec::Vec,
+    };
+
+    use crate::{
+        entry::headers::{extract_keywords_header, inject_header, inject_keywords, strip_headers},
+        flag::KeywordHeader,
+    };
 
     #[test]
     fn extract_x_keywords_comma_separated() {
@@ -293,5 +346,41 @@ mod tests {
         let msg = b"Date: now\n\nbody";
         let out = inject_header(msg, "X-Keywords", "Work");
         assert_eq!(out, b"Date: now\nX-Keywords: Work\n\nbody");
+    }
+
+    #[test]
+    fn normal_keyword_round_trips_via_header() {
+        let keywords = vec!["Important".to_string()];
+        let msg = inject_keywords(
+            b"Date: now\r\n\r\nhdr".to_vec(),
+            KeywordHeader::XKeywords,
+            &keywords,
+        );
+        let kws = extract_keywords_header(&msg, KeywordHeader::XKeywords);
+        assert_eq!(kws, keywords);
+    }
+
+    #[test]
+    fn keyword_with_separator_is_dropped_not_corrupted() {
+        let msg = b"Date: now\r\n\r\nsep".to_vec();
+        let keywords = vec!["Foo,Bar".to_string()];
+        let out = inject_keywords(msg.clone(), KeywordHeader::XKeywords, &keywords);
+        assert_eq!(out, msg);
+
+        let keywords = vec!["Foo Bar".to_string(), "Work".to_string()];
+        let out = inject_keywords(msg, KeywordHeader::XLabel, &keywords);
+        let kws = extract_keywords_header(&out, KeywordHeader::XLabel);
+        assert_eq!(kws, ["Work"]);
+    }
+
+    #[test]
+    fn a_keyword_holding_a_line_break_adds_no_header_to_the_message() {
+        let keywords: Vec<String> = ["Work", "x\r\nBcc: eve@example.org", "y\r\n\r\nbody"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let msg = b"Subject: a\r\n\r\nhello".to_vec();
+        let out = inject_keywords(msg, KeywordHeader::XKeywords, &keywords);
+        assert_eq!(out, b"X-Keywords: Work\r\nSubject: a\r\n\r\nhello");
     }
 }

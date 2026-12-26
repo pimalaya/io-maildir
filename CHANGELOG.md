@@ -7,11 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `maildir::load::maildir_load`, the coroutine opening an existing Maildir of a store, which `MaildirClient::load_maildir` did with `std::fs` in 0.5.0; its `MaildirLoadError` holds the `NotAFolder`, `NotDir` and `MissingSubdir` causes `MaildirClientError` held.
+- Added `entry::delete::maildir_entry_delete` and `entry::read::{maildir_entry_read, maildir_entry_read_many, maildir_entry_read_readable}`, the coroutines behind 0.5.0's `delete_entry`, `read_entry`, `read_entries` and `read_readable_entries`, which called `std::fs` themselves.
+- Added `options::MaildirOptions`, where the coroutines keep custom keywords (`dovecot_keywords`, `keywords_header`) and which headers a read strips (`strip_headers`).
+- Added `coroutine::MaildirFsError`, a failed filesystem request and the path it named, and `coroutine::MaildirIo`, the bound every coroutine runs over.
+- Added `client::MaildirRun` and `client::MaildirRunAsync`, io-free's runners extended with every Maildir operation by `run_traits!`, for any catalogue answering the filesystem requests (`coroutine::MaildirIo`): an application declares its catalogue with `app!` (io-fs-std's module, say) and calls `maildir_create`, `maildir_delete`, `maildir_list`, `maildir_load`, `maildir_rename`, `maildir_flags_add`, `maildir_flags_remove`, `maildir_flags_set`, `maildir_entry_locate`, `maildir_entry_locate_many`, `maildir_entry_get`, `maildir_entry_delete`, `maildir_entry_list`, `maildir_entry_read`, `maildir_entry_read_many`, `maildir_entry_read_readable`, `maildir_entry_store`, `maildir_entry_copy`, `maildir_entry_move`, `maildir_dovecot_load` and `maildir_dovecot_store` on it. Each runs one coroutine and returns `MaildirClientError`; the async twin returns `Send` futures.
+- Added `client::MaildirSession`, the no_std value lent to the commands resolving a mailbox name or reading options: the `MaildirStore` and the `MaildirOptions`. `MaildirSession::new` builds the fs layout with the info separator of the target (`;` on Windows), as 0.5.0's `MaildirClient::new` did.
+
+  ```rust
+  // before
+  let mut client = MaildirClient::new(root);
+  let inbox = client.load_maildir("INBOX")?;
+  client.store(&inbox, MaildirSubdir::New, &flags, bytes)?;
+  // after
+  io_free::app! {
+      env: io_env_std;
+      fs: io_fs_std;
+      time: io_time_std;
+  }
+  let mut app = App::new(&());
+  let session = MaildirSession::new(root);
+  let inbox = app.maildir_load(&session, "INBOX")?;
+  app.maildir_entry_store(&session, &inbox, MaildirSubdir::New, &flags, bytes)?;
+  ```
+- Added the `pim` feature, Maildir as a backend of io-pim's contract, `no_std`: `pim::MaildirPimConfig` (the `MaildirStore` and the `MaildirOptions`) implements io-pim's `PimBackend` with `type Session = ()`, `PimCapabilities` (the rows of what a Maildir serves, each with its level and note) and io-pim's `Send` capability traits, each taking the lent session and a params struct, and giving an output struct. `PimSessionOpen` opens and closes nothing and ignores any secret given; each call reads the store anew. A mailbox listing resolves each alias it is given to the path of its Maildir (`PimMailboxes::aliases`), one failing to resolve left out. The important and junk flags are served only with `MaildirOptions::dovecot_keywords` on (`PimCapabilities::support` reads the configuration), declared unsupported otherwise. The binding draws no name input: the coroutines it runs ask the wall clock and the host's identity of the catalogue.
+
+### Changed
+
+- **BREAKING**: Moved the client error into its own module, with no re-export: `client::MaildirClientError` is now `client::error::MaildirClientError`.
+- **BREAKING**: Ported the crate onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, ..)` asking the requests of io-fs's filesystem group, one path per request (`FsPathMeta`, `FsDirRead`, `FsFileWrite`, `FsPathRename`, `FsFileSync`, `FsDirSync` and so on), in place of `MaildirCoroutine::resume` with batched `MaildirYield` requests. `MaildirFooBar::new(..)` becomes `maildir_foo_bar(io, ..)` with borrowed arguments (`MaildirEntryStore` is `entry::store::maildir_entry_store`, `MaildirFlagsAdd` is `flag::add::maildir_flags_add`, `MaildirDovecotLoad` is `dovecot::load::maildir_dovecot_load`, and so on); errors and outputs keep their names. A catalogue holding a filesystem module answers them. The `MaildirCoroutine` trait, `MaildirCoroutineState`, `MaildirYield`, `MaildirReply`, `MaildirFileKind` and the `maildir_try!` macro are gone, as is every `UnexpectedArg` error variant; each error gains an `Fs(MaildirFsError)` variant naming the path that failed.
+- **BREAKING**: Replaced the crate's own requests for the wall clock, the process id, the counter and the host name (`WantsTime`, `WantsPid`, `WantsCounter`, `WantsHostname`) with io-time's `TimeWall` and io-env's `EnvPidGet` and `EnvHostnameGet`, asked when a coroutine names a file; the counter is drawn from a process-wide atomic count of the crate's own. `coroutine::MaildirIo` holds the three requests, so a catalogue running the commands names a time and an env module (io-time-std's and io-env-std's, say) beside its filesystem one. A name reads as before for the same time, pid, counter and host name. A store allocating keyword slots writes the `dovecot-keywords` file through a temporary file of its own name, renamed away before the entry is named and written.
+- **BREAKING**: Gave the coroutines writing or reading entries the `MaildirOptions` the client held: `maildir_entry_store` injects the keyword header and allocates dovecot slots, `maildir_entry_copy` and `maildir_entry_move` rename the keyword letters through the target's file, `maildir_flags_add`, `maildir_flags_remove` and `maildir_flags_set` resolve keywords, `maildir_entry_get` and the reads resolve them, as `MaildirClient` did on top of them in 0.5.0. With `MaildirOptions::default()`, keywords are dropped. A copy or a move now delivers the entry under its renamed letters at once, where 0.5.0 delivered it with the source's letters, then renamed it.
+- **BREAKING**: Replaced `MaildirClient` (the std client of 0.5.0) with the commands of `MaildirRun` and `MaildirRunAsync` run on the application's catalogue: the crate builds no host. The commands take borrowed arguments and are named after their coroutine: `load_maildir` is `maildir_load`, `create_maildir` `maildir_create`, `delete_maildir` `maildir_delete`, `list_maildirs` `maildir_list`, `rename_maildir` `maildir_rename`, `add_flags` `maildir_flags_add`, `remove_flags` `maildir_flags_remove`, `set_flags` `maildir_flags_set`, `locate` `maildir_entry_locate`, `locate_many` `maildir_entry_locate_many`, `get` `maildir_entry_get`, `delete_entry` `maildir_entry_delete`, `list_entries` `maildir_entry_list`, `read_entry` `maildir_entry_read`, `read_entries` `maildir_entry_read_many`, `read_readable_entries` `maildir_entry_read_readable`, `store` `maildir_entry_store`, `copy` `maildir_entry_copy`, `r#move` `maildir_entry_move`, `load_dovecot_keywords` `maildir_dovecot_load`, `store_dovecot_keywords` `maildir_dovecot_store`. Those resolving a name or reading options take the `MaildirSession`; those that may write a file of their own (store, copy, move, flag add and set, keyword-file store) take no input of its name, asking the wall clock, the process id and the host name of the catalogue when they name it. `maildir_entry_locate` returns `MaildirEntryLocateOutput` and `maildir_entry_store` `MaildirEntryStoreOutput` instead of tuples, and `maildir_entry_read_readable` a `Result`, failing only on an interruption. `read_entries_par` is gone: a batch read spread over threads is a pool of catalogues of the application's, one per thread. Skipping the flushes of a bulk import is a filesystem module of the application's acknowledging them.
+- **BREAKING**: Moved the `dovecot_keywords`, `keywords_header` and `strip_headers` fields of the client to `MaildirOptions`, held by the session (`session.options.dovecot_keywords = true`).
+- **BREAKING**: Reshaped `MaildirClientError`: `NotDir`, `MissingSubdir` and `NotAFolder` moved to `MaildirLoadError`, under its `MaildirLoad` variant, `Io` is gone, `MaildirLoad`, `EntryDelete` and `EntryRead` are new, and `MaildirDovecotLoad` and `MaildirDovecotStore` are renamed `DovecotLoad` and `DovecotStore`, Target_Verb like the other variants. A filesystem failure is a `MaildirFsError` naming its path, its source an io-fs `FsError` (`NotFound`, `PermissionDenied` and so on) whose own source is the host's `io::Error`.
+- **BREAKING**: Moved `MaildirListing` and `MaildirUnreadableFolder` to `maildir::list`, `maildir_list` returning the listing (the folders it could not read included) whatever host runs it; `MaildirEntriesRead` and `MaildirUnreadableEntry` moved to `entry::read`. Their `error` is a `MaildirFsError`.
+- **BREAKING**: Stopped the `client` and `pim` features pulling `std`: the `std` feature holds the conversions between `MaildirFsPath` and std's paths alone and no longer implies `client`. gethostname and pimalaya-stream are no dependency any more.
+- **BREAKING**: Moved onto io-fs, io-free holding no request since its split of 2026-12-13: the coroutines ask io-fs's filesystem requests, whose types come from `io_fs` instead of `io_free::fs` (`io_fs::FsError`, `io_fs::Fs`, `io_fs::dir::FsDirEntry`, `io_fs::path::FsKind`, `io_fs::file::FsFileWriteParams` in the public signatures and the `MaildirIo` bound), through the extension trait `io_fs::FsAsk`. A catalogue names io-fs-std's module (`fs: io_fs_std;`) where it named io-free-hosts' (`fs: io_free_hosts::fs::std;`), and a module of its own names its slot `io_fs::FsSlot` in place of `io_free::slot::Fs`. The crate depends on io-fs beside io-free.
+- Changed a store, a copy and a keyword-file write to create their file under `tmp/` empty first, then fill it: a store is six requests (create, write, flush, probe, rename, flush). A `tmp/` gone is created, then the empty file again, only when that creation failed with `NotFound`, where 0.5.0's client created the parent before every write; the message is never copied for the retry.
+- Changed the lookups, listings and folder walks to one request per path: a listing reads `new/` then `cur/`, a lookup probes `new/`, `tmp/` then `cur/` one by one, a batch lookup reads the three subdirectories, the Maildir walk reads each folder (resolving its canonical path first) and probes the `cur`, `new` and `tmp` of a folder it does not read.
+- Changed the `pim` envelope search to evaluate io-pim's filter in the coroutine with io-pimdir's `pim_search_hit` (io-pimdir joins the `pim` feature, with its `pim` feature and no SQLite): the catalogue no longer answers a search request (`PimSearchMatch`, gone from io-pim), and a day is read from its span in the user's zone (`PimSearchDay`).
+- Raised the minimum supported Rust version to 1.92, the single MSRV of the whole Pimalaya family.
+- Dropped the thiserror dependency: every error is written by hand, and its message says its own level only, the error it wraps being its source and nothing else. `MaildirFsError` reads `Maildir filesystem request on <path> failed`, its `FsError` as source, where it printed `<path>: <cause>`; print the whole chain by walking `source()`.
+- Cut the capability notes to 50 characters, naming no application and no RFC.
+
+### Removed
+
+- **BREAKING**: Removed the `parser` and `serde` features with `MaildirFullEntry::parsed` and `MaildirFullEntry::headers`: give `MaildirFullEntry::contents` to the parser of your choice, mail-parser included.
+- **BREAKING**: Removed `parse_dovecot_keywords`, `serialize_dovecot_keywords` and `rewrite_dovecot_keywords` of `dovecot::utils`, and `extract_keywords_header`, `strip_headers` and `inject_header` of `entry::headers`, from the public API.
+
 ### Fixed
+
+- Fixed a flag write (`maildir_flags_add`, `maildir_flags_remove`, `maildir_flags_set`) silently replacing another entry holding the name it renamed to, such as `cur/abc:2,S` when `new/abc` gained `S`.
+
+  The new name is now probed with `FsPathMeta` before a rename that changes it: a name taken fails the write with `AlreadyExists` naming it, both files left as they were.
+
+- Fixed a store, a copy or a move given the name inputs of an earlier delivery silently replacing the entry it delivered.
+
+  The file under `tmp/` is now created empty, only when none is there, before the bytes are written or copied into it, and the final name is probed with `FsPathMeta` before the rename: a name taken fails the operation with `AlreadyExists` naming it, the file under `tmp/` removed. The probe narrows, but does not close, the race with another process taking the name between the probe and the rename.
 
 - Fixed `MaildirClient::copy` and `r#move` landing an entry without its keywords when the source's `dovecot-keywords` file cannot be read.
 
   With `dovecot_keywords` set, the file was read as empty, so no letter of the entry named a keyword and all were dropped, the transfer succeeding. It is now refused before the entry is touched. An entry carrying no keyword letter is transferred as before, and reading a mailbox still degrades to unresolved keywords.
+
+- Fixed a store, a copy or a keyword-file write leaving its file under `tmp/` behind when the flush of that file or its rename failed.
+
+  The file is now removed before the operation fails with the error of the flush or the rename. A removal failing is logged and never replaces that error.
 
 ## [0.5.0] - 2026-11-15
 

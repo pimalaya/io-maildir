@@ -1,12 +1,12 @@
-//! End-to-end Maildir test flow.
+//! # End-to-end Maildir test flow
 //!
-//! Drives the full [`MaildirClient`] surface against a freshly created
-//! tempdir. The test is autonomous: it provisions its own Maildirs and
-//! its own messages, then exercises every public operation in
-//! sequence:
+//! Runs the `MaildirRun` commands on a catalogue over io-fs-std's
+//! filesystem module, against a freshly created tempdir. The test is
+//! autonomous: it provisions its own Maildirs and its own messages, then
+//! exercises every public operation in sequence:
 //!
 //! ```text
-//! NEW CLIENT
+//! NEW CATALOGUE
 //!   → MAILDIR LIST              (baseline: empty)
 //!   → MAILDIR CREATE inbox / drafts
 //!   → MAILDIR LIST              (verify both visible)
@@ -14,7 +14,6 @@
 //!   → LIST ENTRIES              (verify count + ids, no body read)
 //!   → READ ENTRY                (single, body round-trip)
 //!   → READ ENTRIES              (sequential bulk)
-//!   → READ ENTRIES PAR          (parallel bulk, same result as seq)
 //!   → GET                       (full message by id)
 //!   → LOCATE                    (path + subdir + flags by id)
 //!   → FLAGS SET on /new         (no-op: verify path/subdir/flags unchanged)
@@ -28,17 +27,22 @@
 //!   → MAILDIR LIST              (final state: only inbox)
 //! ```
 
-#![cfg(feature = "client")]
+#![cfg(all(feature = "client", feature = "std"))]
 
-use std::path::Path;
+mod on_disk;
+
+use std::{fs, path::Path};
 
 use io_maildir::{
-    client::MaildirClient,
+    client::MaildirRun,
+    entry::{locate::MaildirEntryLocateOutput, store::MaildirEntryStoreOutput},
     flag::{MaildirFlag, MaildirFlags},
     maildir::MaildirSubdir,
     path::MaildirFsPath,
 };
 use tempfile::tempdir;
+
+use crate::on_disk::OnDisk;
 
 #[test]
 fn end_to_end() {
@@ -46,23 +50,34 @@ fn end_to_end() {
 
     let dir = tempdir().expect("create tempdir");
     let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
-    let client = MaildirClient::new(root.clone());
+    let mut disk = OnDisk::new(root.clone());
 
     // ── MAILDIR LIST (baseline) ─────────────────────────────────────
 
-    let maildirs = client
-        .list_maildirs()
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
         .expect("list maildirs (baseline)")
         .maildirs;
     assert!(maildirs.is_empty(), "root should be empty initially");
 
     // ── MAILDIR CREATE ──────────────────────────────────────────────
 
-    client.create_maildir("inbox").expect("create inbox");
-    client.create_maildir("drafts").expect("create drafts");
+    disk.app
+        .maildir_create(&disk.session, "inbox")
+        .expect("create inbox");
+    disk.app
+        .maildir_create(&disk.session, "drafts")
+        .expect("create drafts");
 
-    let inbox = client.load_maildir("inbox").expect("load inbox");
-    let drafts = client.load_maildir("drafts").expect("load drafts");
+    let inbox = disk
+        .app
+        .maildir_load(&disk.session, "inbox")
+        .expect("load inbox");
+    let drafts = disk
+        .app
+        .maildir_load(&disk.session, "drafts")
+        .expect("load drafts");
 
     for maildir in [&inbox, &drafts] {
         assert!(Path::new(maildir.cur().as_str()).is_dir());
@@ -72,7 +87,11 @@ fn end_to_end() {
 
     // ── MAILDIR LIST (after create) ─────────────────────────────────
 
-    let maildirs = client.list_maildirs().expect("list maildirs").maildirs;
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
+        .expect("list maildirs")
+        .maildirs;
     assert_eq!(maildirs.len(), 2);
     assert!(maildirs.contains(&inbox));
     assert!(maildirs.contains(&drafts));
@@ -83,27 +102,42 @@ fn end_to_end() {
     let body_b = build_eml("bob@example.org", "second");
     let body_c = build_eml("carol@example.org", "third");
 
-    let (id_a, path_a) = client
-        .store(
-            inbox.clone(),
+    let MaildirEntryStoreOutput {
+        id: id_a,
+        path: path_a,
+    } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &inbox,
             MaildirSubdir::New,
-            MaildirFlags::default(),
+            &MaildirFlags::default(),
             body_a.clone().into_bytes(),
         )
         .expect("store first message");
-    let (id_b, path_b) = client
-        .store(
-            inbox.clone(),
+    let MaildirEntryStoreOutput {
+        id: id_b,
+        path: path_b,
+    } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &inbox,
             MaildirSubdir::Cur,
-            MaildirFlags::default(),
+            &MaildirFlags::default(),
             body_b.clone().into_bytes(),
         )
         .expect("store second message");
-    let (id_c, path_c) = client
-        .store(
-            inbox.clone(),
+    let MaildirEntryStoreOutput {
+        id: id_c,
+        path: path_c,
+    } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &inbox,
             MaildirSubdir::Cur,
-            MaildirFlags::from_iter([MaildirFlag::Seen]),
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
             body_c.clone().into_bytes(),
         )
         .expect("store third message");
@@ -123,7 +157,7 @@ fn end_to_end() {
 
     // ── LIST ENTRIES (no body read) ─────────────────────────────────
 
-    let entries = client.list_entries(inbox.clone()).expect("list entries");
+    let entries = disk.app.maildir_entry_list(&inbox).expect("list entries");
     assert_eq!(entries.len(), 3, "expected three entries after store");
 
     let listed_ids: Vec<&str> = entries.iter().filter_map(|e| e.id()).collect();
@@ -150,15 +184,19 @@ fn end_to_end() {
         .iter()
         .find(|e| e.id() == Some(id_a.as_str()))
         .expect("locate entry_a");
-    let msg_a = client.read_entry(&inbox, entry_a).expect("read entry_a");
+    let msg_a = disk
+        .app
+        .maildir_entry_read(&disk.session, &inbox, entry_a)
+        .expect("read entry_a");
     assert_eq!(msg_a.id(), Some(id_a.as_str()));
     assert_eq!(msg_a.contents(), body_a.as_bytes());
 
     // ── READ ENTRIES (sequential bulk) ──────────────────────────────
 
     let entries_vec: Vec<_> = entries.iter().cloned().collect();
-    let bulk_seq = client
-        .read_entries(&inbox, &entries_vec)
+    let bulk_seq = disk
+        .app
+        .maildir_entry_read_many(&disk.session, &inbox, &entries_vec)
         .expect("read entries (sequential)");
     assert_eq!(bulk_seq.len(), 3);
     let seq_ids: Vec<&str> = bulk_seq.iter().filter_map(|m| m.id()).collect();
@@ -166,26 +204,25 @@ fn end_to_end() {
         assert!(seq_ids.contains(&id.as_str()));
     }
 
-    // ── READ ENTRIES PAR (parallel bulk, identical result) ──────────
-
-    let bulk_par = client
-        .read_entries_par(&inbox, &entries_vec)
-        .expect("read entries (parallel)");
-    assert_eq!(
-        bulk_par, bulk_seq,
-        "sequential and parallel bulk reads must produce the same set",
-    );
-
     // ── GET (full message by id) ────────────────────────────────────
 
-    let fetched = client.get(inbox.clone(), &id_b).expect("get entry_b");
+    let fetched = disk
+        .app
+        .maildir_entry_get(&disk.session, &inbox, &id_b)
+        .expect("get entry_b");
     assert_eq!(fetched.id(), Some(id_b.as_str()));
     assert_eq!(fetched.contents(), body_b.as_bytes());
 
     // ── LOCATE (path + subdir + flags) ──────────────────────────────
 
-    let (located_path, located_subdir, located_flags) =
-        client.locate(inbox.clone(), &id_a).expect("locate entry_a");
+    let MaildirEntryLocateOutput {
+        path: located_path,
+        subdir: located_subdir,
+        flags: located_flags,
+    } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id_a)
+        .expect("locate entry_a");
     assert_eq!(located_path, path_a);
     assert_eq!(located_subdir, MaildirSubdir::New);
     assert!(located_flags.is_empty(), "entry_a stored without flags");
@@ -194,15 +231,21 @@ fn end_to_end() {
 
     // Per the Maildir spec, only /cur carries flags, so an entry in
     // /new gaining one moves there under the same id.
-    client
-        .set_flags(
-            inbox.clone(),
+    disk.app
+        .maildir_flags_set(
+            &disk.session,
+            &inbox,
             &id_a,
-            MaildirFlags::from_iter([MaildirFlag::Seen]),
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
         )
         .expect("set flags on /new entry_a");
-    let (moved_path, moved_subdir, moved_flags) = client
-        .locate(inbox.clone(), &id_a)
+    let MaildirEntryLocateOutput {
+        path: moved_path,
+        subdir: moved_subdir,
+        flags: moved_flags,
+    } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id_a)
         .expect("locate entry_a after set");
     assert_eq!(moved_subdir, MaildirSubdir::Cur);
     assert_eq!(moved_path, inbox.cur().join(&format!("{id_a}:2,S")));
@@ -214,16 +257,22 @@ fn end_to_end() {
 
     // ── FLAGS SET (renames /cur file) ───────────────────────────────
 
-    client
-        .set_flags(
-            inbox.clone(),
+    disk.app
+        .maildir_flags_set(
+            &disk.session,
+            &inbox,
             &id_b,
-            MaildirFlags::from_iter([MaildirFlag::Seen]),
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
         )
         .expect("set flags Seen on entry_b");
 
-    let (after_set_path, after_set_subdir, after_set_flags) = client
-        .locate(inbox.clone(), &id_b)
+    let MaildirEntryLocateOutput {
+        path: after_set_path,
+        subdir: after_set_subdir,
+        flags: after_set_flags,
+    } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id_b)
         .expect("locate entry_b after set");
     assert_eq!(after_set_subdir, MaildirSubdir::Cur);
     assert!(after_set_flags.contains(&MaildirFlag::Seen));
@@ -235,32 +284,42 @@ fn end_to_end() {
 
     // ── FLAGS ADD (union with existing) ─────────────────────────────
 
-    client
-        .add_flags(
-            inbox.clone(),
+    disk.app
+        .maildir_flags_add(
+            &disk.session,
+            &inbox,
             &id_b,
-            MaildirFlags::from_iter([MaildirFlag::Flagged]),
+            &MaildirFlags::from_iter([MaildirFlag::Flagged]),
         )
         .expect("add Flagged on entry_b");
 
-    let (_, _, after_add_flags) = client
-        .locate(inbox.clone(), &id_b)
+    let MaildirEntryLocateOutput {
+        flags: after_add_flags,
+        ..
+    } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id_b)
         .expect("locate entry_b after add");
     assert!(after_add_flags.contains(&MaildirFlag::Seen));
     assert!(after_add_flags.contains(&MaildirFlag::Flagged));
 
     // ── FLAGS REMOVE (subtraction) ──────────────────────────────────
 
-    client
-        .remove_flags(
-            inbox.clone(),
+    disk.app
+        .maildir_flags_remove(
+            &disk.session,
+            &inbox,
             &id_b,
-            MaildirFlags::from_iter([MaildirFlag::Seen]),
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
         )
         .expect("remove Seen on entry_b");
 
-    let (_, _, after_remove_flags) = client
-        .locate(inbox.clone(), &id_b)
+    let MaildirEntryLocateOutput {
+        flags: after_remove_flags,
+        ..
+    } = disk
+        .app
+        .maildir_entry_locate(&inbox, &id_b)
         .expect("locate entry_b after remove");
     assert!(!after_remove_flags.contains(&MaildirFlag::Seen));
     assert!(after_remove_flags.contains(&MaildirFlag::Flagged));
@@ -269,25 +328,27 @@ fn end_to_end() {
 
     // A copy is a fresh delivery into the target: it mints a brand-new
     // unique name (never reuses the source basename) and preserves flags.
-    let copy_id = client
-        .copy(
+    let copy_id = disk
+        .app
+        .maildir_entry_copy(
+            &disk.session,
             &id_b,
-            inbox.clone(),
-            drafts.clone(),
+            &inbox,
+            &drafts,
             Some(MaildirSubdir::Cur),
         )
         .expect("copy entry_b to drafts");
     assert_ne!(copy_id, id_b);
-    client
-        .locate(drafts.clone(), &copy_id)
+    disk.app
+        .maildir_entry_locate(&drafts, &copy_id)
         .expect("the copy is found by the id it got");
 
     assert_eq!(
-        client.list_entries(inbox.clone()).unwrap().len(),
+        disk.app.maildir_entry_list(&inbox).unwrap().len(),
         3,
         "inbox still holds 3 entries after copy",
     );
-    let drafts_after_copy = client.list_entries(drafts.clone()).unwrap();
+    let drafts_after_copy = disk.app.maildir_entry_list(&drafts).unwrap();
     assert_eq!(
         drafts_after_copy.len(),
         1,
@@ -300,8 +361,8 @@ fn end_to_end() {
         "copy must mint a fresh id, not reuse the source basename",
     );
     assert_eq!(
-        client
-            .read_entry(&drafts, copy_b)
+        disk.app
+            .maildir_entry_read(&disk.session, &drafts, copy_b)
             .expect("read copied entry")
             .contents(),
         body_b.as_bytes(),
@@ -313,7 +374,7 @@ fn end_to_end() {
         "copy must preserve the source flags",
     );
     assert_eq!(
-        std::fs::read_dir(drafts.tmp().as_str())
+        fs::read_dir(drafts.tmp().as_str())
             .expect("read drafts tmp")
             .count(),
         0,
@@ -323,21 +384,22 @@ fn end_to_end() {
     // ── MOVE (inbox → drafts, entry_c) ──────────────────────────────
 
     // A move relocates the entry under a fresh unique name as well.
-    client
-        .r#move(
+    disk.app
+        .maildir_entry_move(
+            &disk.session,
             &id_c,
-            inbox.clone(),
-            drafts.clone(),
+            &inbox,
+            &drafts,
             Some(MaildirSubdir::Cur),
         )
         .expect("move entry_c to drafts");
 
     assert_eq!(
-        client.list_entries(inbox.clone()).unwrap().len(),
+        disk.app.maildir_entry_list(&inbox).unwrap().len(),
         2,
         "inbox should hold 2 entries after move",
     );
-    let drafts_after_move = client.list_entries(drafts.clone()).unwrap();
+    let drafts_after_move = disk.app.maildir_entry_list(&drafts).unwrap();
     assert_eq!(
         drafts_after_move.len(),
         2,
@@ -352,8 +414,8 @@ fn end_to_end() {
 
     // ── RENAME (drafts → archive) ───────────────────────────────────
 
-    client
-        .rename_maildir("drafts", "archive")
+    disk.app
+        .maildir_rename(&disk.session, "drafts", "archive")
         .expect("rename drafts → archive");
     assert!(
         !Path::new(root.join("drafts").as_str()).exists(),
@@ -364,40 +426,48 @@ fn end_to_end() {
         "new archive path should exist",
     );
 
-    let archive = client
-        .load_maildir("archive")
+    let archive = disk
+        .app
+        .maildir_load(&disk.session, "archive")
         .expect("load archive after rename");
 
     // The copy of body_b lives in archive under a fresh id; find it by
     // content (not by id_b, which the copy no longer carries) and delete it.
-    let archive_entries = client
-        .list_entries(archive.clone())
+    let archive_entries = disk
+        .app
+        .maildir_entry_list(&archive)
         .expect("list archive entries");
     let archived_b = archive_entries
         .iter()
         .find(|e| {
-            client
-                .read_entry(&archive, e)
+            disk.app
+                .maildir_entry_read(&disk.session, &archive, e)
                 .map(|m| m.contents() == body_b.as_bytes())
                 .unwrap_or(false)
         })
         .expect("locate copy of body_b in archive");
-    std::fs::remove_file(archived_b.path().as_str()).expect("remove archived copy of body_b");
+    fs::remove_file(archived_b.path().as_str()).expect("remove archived copy of body_b");
     assert_eq!(
-        client.list_entries(archive.clone()).unwrap().len(),
+        disk.app.maildir_entry_list(&archive).unwrap().len(),
         1,
         "archive should hold 1 entry after manual file removal",
     );
 
     // ── DELETE MAILDIR ──────────────────────────────────────────────
 
-    client.delete_maildir("archive").expect("delete archive");
+    disk.app
+        .maildir_delete(&disk.session, "archive")
+        .expect("delete archive");
     assert!(
         !Path::new(archive.path().as_str()).exists(),
         "archive dir should be removed",
     );
 
-    let maildirs = client.list_maildirs().expect("list after delete").maildirs;
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
+        .expect("list after delete")
+        .maildirs;
     assert_eq!(maildirs.len(), 1, "only inbox should remain");
     assert!(maildirs.contains(&inbox));
 }
@@ -414,4 +484,97 @@ fn build_eml(from: &str, tag: &str) -> String {
         &format!("This is automated test email {tag} from io-maildir tests."),
     ]
     .join("\r\n")
+}
+
+/// The Maildir++ layout on a real store: the root is the inbox and every
+/// folder a dotted sibling of its cur/new/tmp, renamed and deleted with
+/// its children.
+#[test]
+fn a_maildirpp_store_runs_every_command() {
+    let _ = env_logger::try_init();
+
+    let dir = tempdir().expect("create tempdir");
+    let root = MaildirFsPath::new(dir.path().to_string_lossy().into_owned());
+    let mut disk = OnDisk::new(root.clone());
+    disk.session.store.maildirpp = true;
+
+    for name in ["", "Lists", "Lists/rust"] {
+        disk.app
+            .maildir_create(&disk.session, name)
+            .expect("create maildir");
+    }
+    for path in ["cur", ".Lists/cur", ".Lists.rust/new", ".Lists.rust/tmp"] {
+        assert!(Path::new(root.join(path).as_str()).is_dir(), "{path}");
+    }
+    assert!(!Path::new(root.join("Lists").as_str()).exists());
+
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
+        .expect("list maildirs")
+        .maildirs;
+    assert_eq!(maildirs.len(), 3);
+
+    let inbox = disk
+        .app
+        .maildir_load(&disk.session, "")
+        .expect("load inbox");
+    let rust = disk
+        .app
+        .maildir_load(&disk.session, "Lists/rust")
+        .expect("load Lists/rust");
+    assert_eq!(rust.path(), &root.join(".Lists.rust"));
+
+    let body = build_eml("dave@example.org", "maildir++");
+    let MaildirEntryStoreOutput { id, .. } = disk
+        .app
+        .maildir_entry_store(
+            &disk.session,
+            &rust,
+            MaildirSubdir::Cur,
+            &MaildirFlags::from_iter([MaildirFlag::Seen]),
+            body.clone().into_bytes(),
+        )
+        .expect("store into Lists/rust");
+
+    let copy_id = disk
+        .app
+        .maildir_entry_copy(&disk.session, &id, &rust, &inbox, None)
+        .expect("copy into the inbox");
+    let copy = disk
+        .app
+        .maildir_entry_get(&disk.session, &inbox, &copy_id)
+        .expect("get the copy");
+    assert_eq!(copy.contents(), body.as_bytes());
+
+    disk.app
+        .maildir_rename(&disk.session, "Lists", "Archive")
+        .expect("rename Lists to Archive");
+    assert!(!Path::new(root.join(".Lists").as_str()).exists());
+    assert!(!Path::new(root.join(".Lists.rust").as_str()).exists());
+
+    let archived = disk
+        .app
+        .maildir_load(&disk.session, "Archive/rust")
+        .expect("load Archive/rust");
+    assert_eq!(archived.path(), &root.join(".Archive.rust"));
+    let moved = disk
+        .app
+        .maildir_entry_get(&disk.session, &archived, &id)
+        .expect("the entry follows its folder");
+    assert_eq!(moved.contents(), body.as_bytes());
+
+    disk.app
+        .maildir_delete(&disk.session, "Archive")
+        .expect("delete Archive");
+    assert!(!Path::new(root.join(".Archive").as_str()).exists());
+    assert!(!Path::new(root.join(".Archive.rust").as_str()).exists());
+
+    let maildirs = disk
+        .app
+        .maildir_list(&disk.session)
+        .expect("list after delete")
+        .maildirs;
+    assert_eq!(maildirs.len(), 1, "only the inbox should remain");
+    assert!(maildirs.contains(&inbox));
 }

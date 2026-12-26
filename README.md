@@ -2,10 +2,12 @@
 
 Maildir client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, both no_std:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole Maildir logic, usable anywhere
-- Mid-level **std client**: a standard, blocking client driving the coroutines against the local filesystem
+- Low-level **I/O-free** coroutines: `async fn`s over [io-free](https://github.com/pimalaya/io-free), [io-fs](https://github.com/pimalaya/io-fs), [io-time](https://github.com/pimalaya/io-time) and [io-env](https://github.com/pimalaya/io-env) containing the whole Maildir logic, usable anywhere
+- High-level **commands** (`client` feature): `MaildirRun` and `MaildirRunAsync`, io-free's runners extended with every Maildir operation, called on the application's `app!` catalogue; the filesystem, the wall clock, the process id and the host name belong to its modules ([io-fs-std](https://github.com/pimalaya/io-fs-std), [io-time-std](https://github.com/pimalaya/io-time-std) and [io-env-std](https://github.com/pimalaya/io-env-std) are some)
+
+The `std` feature adds the conversions between Maildir paths and std's paths.
 
 ## Table of contents
 
@@ -21,22 +23,49 @@ This library is composed of 2 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines; no filesystem calls, no async runtime, run them from any blocking, async or fuzz harness.
-- **Maildir delivery**: write to the temporary directory, then atomically rename into place, minting a unique identifier from the current time, process id and hostname.
+- **I/O-free coroutines**: no_std `async fn`s asking io-fs's filesystem requests, one path each; no filesystem calls, no async runtime, run them from any blocking, async or fuzz harness.
+- **Maildir delivery**: write to the temporary directory, then atomically rename into place, minting a unique identifier from the current time, process id, a counter and hostname, given to the coroutine by its caller.
 - **Mailbox lifecycle**: create, delete, list and rename Maildirs by logical name.
 - **Layouts**: the nested layout, plain Maildir being its zero-subfolder case, and the Maildir++ flat-dotted layout with the root as inbox.
 - **Flags**: read and rewrite the standard flag letters carried in the entry filename info suffix.
 - **Custom keywords**: round-trip keywords with no standard letter through the dovecot-keywords sidecar or an inline header.
-- **Standard client**: a blocking client driving the coroutines against the local filesystem.
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, whatever its filesystem module.
 
 > [!TIP]
-> I/O Maildir is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the optional client and parser layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-maildir/latest/features).
+> I/O Maildir is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the optional commands and std layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-maildir/latest/features).
 
 ## Specification coverage
 
 Maildir is a de-facto format rather than an RFC, so this library implements it as I/O-agnostic coroutines. It covers the delivery protocol (write to the temporary directory, then atomically rename into the new or current directory, minting a unique identifier from time, process id and hostname), the mailbox lifecycle (create, delete, list and rename), both the nested and the Maildir++ flat-dotted layouts, the standard flag letters carried in the filename info suffix, and custom keywords resolved through either the dovecot-keywords sidecar or an inline header.
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, its filesystem, env and time modules from [io-fs-std](https://github.com/pimalaya/io-fs-std), [io-env-std](https://github.com/pimalaya/io-env-std) and [io-time-std](https://github.com/pimalaya/io-time-std) or its own, then calls the commands of `MaildirRun` on it, lending them the `MaildirSession` of its store:
+
+```rust,ignore
+use io_free::app;
+use io_maildir::{
+    client::{MaildirRun, MaildirSession},
+    flag::MaildirFlags,
+    maildir::MaildirSubdir,
+};
+
+app! {
+    env: io_env_std;
+    fs: io_fs_std;
+    time: io_time_std;
+}
+
+let mut app = App::new(&());
+let session = MaildirSession::new("/home/me/Mail");
+
+let inbox = app.maildir_load(&session, "INBOX")?;
+let flags = MaildirFlags::default();
+let stored = app.maildir_entry_store(&session, &inbox, MaildirSubdir::New, &flags, bytes)?;
+let entries = app.maildir_entry_list(&inbox)?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `MaildirRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-maildir/latest/io_maildir).
 

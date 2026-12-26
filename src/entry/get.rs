@@ -1,136 +1,110 @@
+//! # Entry get
+//!
 //! I/O-free coroutine fetching a Maildir entry by its ID.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_maildir::{client::MaildirClient, entry::get::MaildirEntryGet};
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_free::app;
+//! use io_maildir::client::{MaildirRun, MaildirSession};
 //!
-//! let client = MaildirClient::new("/path/to/root");
-//! let maildir = client.load_maildir("inbox").unwrap();
+//! app! {
+//!     env: io_env_std;
+//!     fs: io_fs_std;
+//!     time: io_time_std;
+//! }
 //!
-//! let coroutine = MaildirEntryGet::new(maildir, "1700000000.1.M0P1.host");
-//! let entry = client.run(coroutine).unwrap();
+//! let mut app = App::new(&());
+//! let session = MaildirSession::new("/path/to/root");
+//! let maildir = app.maildir_load(&session, "inbox").unwrap();
+//!
+//! let id = "1700000000.1.M0P1.host";
+//! let entry = app.maildir_entry_get(&session, &maildir, id).unwrap();
 //!
 //! println!("{} bytes at {}", entry.contents().len(), entry.path());
+//! # }
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt};
 
-use alloc::{collections::BTreeSet, string::ToString};
-
+use io_free::io::Io;
+use io_fs::FsAsk;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*, entry::MaildirFullEntry, entry::locate::*, maildir::Maildir, maildir_try,
-    path::MaildirFsPath,
+    coroutine::{MaildirFsError, MaildirIo, at},
+    dovecot::dovecot_table,
+    entry::{
+        MaildirFullEntry,
+        locate::{MaildirEntryLocateError, maildir_entry_locate},
+    },
+    flag::MaildirFlags,
+    maildir::Maildir,
+    options::MaildirOptions,
 };
 
-/// Failure causes during a [`MaildirEntryGet`] step.
-#[derive(Clone, Debug, Error)]
+/// Failure causes of [`maildir_entry_get`].
+#[derive(Clone, Debug)]
 pub enum MaildirEntryGetError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Maildir message get failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MaildirReply>),
-    /// The inner locate step failed.
-    #[error(transparent)]
-    Locate(#[from] MaildirEntryLocateError),
+    /// The entry could not be located.
+    Locate(MaildirEntryLocateError),
+    /// The entry could not be read.
+    Fs(MaildirFsError),
 }
 
-/// Locates a Maildir entry by ID and reads its contents.
-#[derive(Debug)]
-pub struct MaildirEntryGet {
-    maildir: Maildir,
-    state: State,
-}
-
-impl MaildirEntryGet {
-    /// Builds a coroutine fetching the Maildir entry with the given ID.
-    pub fn new(maildir: Maildir, id: impl ToString) -> Self {
-        Self {
-            state: State::Locate(MaildirEntryLocate::new(maildir.clone(), id)),
-            maildir,
-        }
-    }
-}
-
-impl MaildirCoroutine for MaildirEntryGet {
-    type Yield = MaildirYield;
-    type Return = Result<MaildirFullEntry, MaildirEntryGetError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<MaildirReply>,
-    ) -> MaildirCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Locate(c), arg) => {
-                let out = maildir_try!(c, arg);
-                let paths = BTreeSet::from_iter([out.path.clone()]);
-                self.state = State::Read { path: out.path };
-                MaildirCoroutineState::Yielded(MaildirYield::WantsFileRead(paths))
-            }
-            (State::Read { path }, Some(MaildirReply::FileRead(map))) => {
-                let path = mem::take(path);
-                let contents = map.into_values().next().unwrap_or_default();
-                debug!("got entry");
-                trace!("path: {path}");
-                let entry = self.maildir.entry(path);
-                MaildirCoroutineState::Complete(Ok(MaildirFullEntry::from((entry, contents))))
-            }
-            (_, arg) => {
-                let err = MaildirEntryGetError::UnexpectedArg(arg);
-                MaildirCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Locate(MaildirEntryLocate),
-    Read { path: MaildirFsPath },
-}
-
-impl fmt::Display for State {
+impl fmt::Display for MaildirEntryGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Locate(_) => f.write_str("locate message"),
-            Self::Read { .. } => f.write_str("read entry"),
+            Self::Locate(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::entry::get::*;
-
-    fn maildir() -> Maildir {
-        Maildir::from_path("root")
-    }
-
-    #[test]
-    fn unexpected_reply_returns_error() {
-        let mut cor = MaildirEntryGet::new(maildir(), "abc");
-        expect_wants_file_exists(&mut cor);
-
-        let err = expect_complete_err(&mut cor, Some(MaildirReply::DirCreate));
-        assert!(matches!(err, MaildirEntryGetError::Locate(_)));
-    }
-
-    fn expect_wants_file_exists(cor: &mut MaildirEntryGet) {
-        match cor.resume(None) {
-            MaildirCoroutineState::Yielded(MaildirYield::WantsFileExists(_)) => {}
-            state => panic!("expected WantsFileExists, got {state:?}"),
+impl Error for MaildirEntryGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Locate(err) => err.source(),
+            Self::Fs(err) => err.source(),
         }
     }
+}
 
-    fn expect_complete_err(
-        cor: &mut MaildirEntryGet,
-        arg: Option<MaildirReply>,
-    ) -> MaildirEntryGetError {
-        match cor.resume(arg) {
-            MaildirCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+impl From<MaildirEntryLocateError> for MaildirEntryGetError {
+    fn from(err: MaildirEntryLocateError) -> Self {
+        Self::Locate(err)
     }
+}
+
+impl From<MaildirFsError> for MaildirEntryGetError {
+    fn from(err: MaildirFsError) -> Self {
+        Self::Fs(err)
+    }
+}
+
+/// Locates the entry `id` of `maildir` and reads its contents.
+///
+/// Its custom keywords are resolved as `options` say, through the
+/// `dovecot-keywords` file of `maildir`, read first (a file that cannot
+/// be read naming no keyword), and through the keyword header; its
+/// headers are not stripped.
+pub async fn maildir_entry_get<V: MaildirIo>(
+    io: Io<V>,
+    maildir: &Maildir,
+    id: &str,
+    options: &MaildirOptions,
+) -> Result<MaildirFullEntry, MaildirEntryGetError> {
+    let table = dovecot_table(io, maildir, options.dovecot_keywords).await?;
+    let path = maildir_entry_locate(io, maildir, id).await?.path;
+    let contents = io.file_read(path.as_str()).await.map_err(at(&path))?;
+
+    debug!("got entry");
+    trace!("path: {path}");
+
+    let mut entry = MaildirFullEntry::from((maildir.entry(path), contents));
+    let header = options.keywords_header;
+    entry.flags = MaildirFlags::with_keywords(&entry.entry, &entry.contents, &table, header);
+    Ok(entry)
 }

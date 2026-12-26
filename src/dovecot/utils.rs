@@ -1,3 +1,5 @@
+//! # Dovecot keywords format
+//!
 //! Pure parsers and serialisers for the `dovecot-keywords` sidecar
 //! file dropped at the root of a Maildir by Dovecot / mbsync, mapping
 //! single lowercase letters `a..z` to keyword names.
@@ -20,7 +22,7 @@ const SLOT_COUNT: u8 = 26;
 /// integer, 0-based) followed by whitespace and the keyword name. Slot
 /// `N` maps to letter `'a' + N` while `N < 26`. Gaps and trailing
 /// whitespace are tolerated; malformed lines are skipped.
-pub fn parse_dovecot_keywords(text: &str) -> BTreeMap<char, String> {
+pub(crate) fn parse_dovecot_keywords(text: &str) -> BTreeMap<char, String> {
     let mut table = BTreeMap::new();
 
     for line in text.lines() {
@@ -53,7 +55,7 @@ pub fn parse_dovecot_keywords(text: &str) -> BTreeMap<char, String> {
 /// format. Slot indices are written in ascending order regardless of
 /// the input ordering, so the output is deterministic. A name holding
 /// a line feed is skipped: it would read back as several slots.
-pub fn serialize_dovecot_keywords(table: &BTreeMap<char, String>) -> String {
+pub(crate) fn serialize_dovecot_keywords(table: &BTreeMap<char, String>) -> String {
     let mut out = String::new();
 
     for (letter, name) in table {
@@ -76,7 +78,10 @@ pub fn serialize_dovecot_keywords(table: &BTreeMap<char, String>) -> String {
 ///
 /// Returns `None` when a line is no `<index> <name>` one: the slot it
 /// stands for is unknown, so the file is not safe to rewrite.
-pub fn rewrite_dovecot_keywords(text: &str, table: &BTreeMap<char, String>) -> Option<String> {
+pub(crate) fn rewrite_dovecot_keywords(
+    text: &str,
+    table: &BTreeMap<char, String>,
+) -> Option<String> {
     let mut out = String::new();
     let mut rest = table.clone();
 
@@ -156,7 +161,11 @@ fn letter_to_slot(c: char) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use crate::dovecot::utils::*;
+    use alloc::{collections::BTreeMap, string::ToString};
+
+    use crate::dovecot::utils::{
+        allocate_keyword_slot, keyword_slot, parse_dovecot_keywords, serialize_dovecot_keywords,
+    };
 
     #[test]
     fn parse_dovecot_table_basic() {
@@ -254,5 +263,12 @@ mod tests {
             table.insert((b'a' + n) as char, format!("k{n}"));
         }
         assert_eq!(allocate_keyword_slot(&mut table, "extra"), None);
+    }
+
+    #[test]
+    fn a_file_holding_a_stray_line_still_names_its_keywords() {
+        let table = parse_dovecot_keywords("0 $Junk\nnot a slot\n");
+        assert_eq!(table.get(&'a'), Some(&"$Junk".to_string()));
+        assert_eq!(table.len(), 1);
     }
 }
